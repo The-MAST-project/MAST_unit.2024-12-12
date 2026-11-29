@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 
 from common.activities import MountActivities, Timing
-from mount import FINDING_HOME_CEILING_SECONDS, FINDING_HOME_GRACE_SECONDS, Mount
+from mount import FINDING_HOME_CEILING_SECONDS, FINDING_HOME_GRACE_SECONDS, Mount, RunawayDetector
 
 AT_REST = (0.0, 0.0, 0.0, 0.0)  # setpoint0, measured0, setpoint1, measured1
 
@@ -27,7 +27,10 @@ def _status(axes=AT_REST, is_slewing: bool = False):
 
     def axis(setpoint, measured):
         return SimpleNamespace(
-            rms_error_arcsec=0.0, setpoint_velocity_degs_per_sec=setpoint, measured_velocity_degs_per_sec=measured
+            rms_error_arcsec=0.0,
+            setpoint_velocity_degs_per_sec=setpoint,
+            measured_velocity_degs_per_sec=measured,
+            position_degs=0.0,
         )
 
     return SimpleNamespace(mount=SimpleNamespace(is_slewing=is_slewing, axis0=axis(sp0, v0), axis1=axis(sp1, v1)))
@@ -44,6 +47,8 @@ class Stub:
         self.activities = MountActivities(0)
         self.timings: dict = {}
         self._warned_no_axis_velocities = False
+        self._runaway_detector = RunawayDetector()
+        self._runaway = None
         self.status = _status(axes, is_slewing)
         self.pw = SimpleNamespace(status=lambda: self.status)
         self.start_activity(MountActivities.StartingUp)
@@ -65,6 +70,9 @@ class Stub:
 
     def _end_abort_when_at_rest(self, status):
         return Mount._end_abort_when_at_rest(self, status)  # type: ignore[arg-type]
+
+    def _trip_if_running_away(self, status):
+        return Mount._trip_if_running_away(self, status)  # type: ignore[arg-type]
 
     def tick(self, axes=None, is_slewing=None):
         if axes is not None or is_slewing is not None:
