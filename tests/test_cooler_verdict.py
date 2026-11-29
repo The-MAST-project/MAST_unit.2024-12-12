@@ -18,7 +18,7 @@ from imagers.cooler import CoolerState, log_cooler_verdict
 
 #: What a scraper keys on. Changing the line means changing this, which is the point.
 VERDICT = re.compile(
-    r"^(?:DEGRADED )?cooler=(regulating|unreached) temp=(-?\d+\.\d) set-point=(-?\d+\.\d) "
+    r"^(?:DEGRADED )?cooler=(regulating|unreached|stalled) temp=(-?\d+\.\d) set-point=(-?\d+\.\d) "
     r"power=(\d+|unknown) after=(\d+)s"
 )
 
@@ -45,6 +45,16 @@ def test_a_set_point_reached_is_logged_healthy(caplog):
     level, message = _message(caplog)
     assert level == "INFO"
     assert message == "cooler=regulating temp=5.4 set-point=5.0 power=31 after=412s"
+    assert VERDICT.match(message)
+
+
+def test_a_stalled_cooler_is_logged_degraded_with_its_rate(caplog):
+    with caplog.at_level("INFO"):
+        log_cooler_verdict(CoolerState.Stalled, 29.8, 5.0, 100.0, 125.0, rate_per_minute=-0.04)
+
+    level, message = _message(caplog)
+    assert level == "WARNING"
+    assert message.startswith("DEGRADED cooler=stalled temp=29.8 set-point=5.0 power=100 after=125s rate=-0.04C/min ")
     assert VERDICT.match(message)
 
 

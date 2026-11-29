@@ -409,3 +409,130 @@ class TestCoolingDown:
         imager.turn_cooler_off()
         assert not imager.is_active(ImagerActivities.CoolingDown)
         assert backend.cooler_on is False
+
+
+POLL_SECONDS = 10.0  # `_imager`'s temp_check_interval
+
+
+class _Curve(FakeBackend):
+    """A sensor whose temperature is a function of the watcher's clock; None is a failed read."""
+
+    def __init__(self, curve, clock, set_point: float = 5.0):
+        super().__init__(set_point=set_point)
+        self._curve = curve
+        self._clock = clock
+
+    @property
+    def temperature(self):
+        value = self._curve(self._clock[0])
+        if value is None:
+            raise RuntimeError("read failed")
+        return value
+
+
+def _watch_curve(monkeypatch, curve, until: float, set_point: float = 5.0):
+    """Run the watcher on `curve` (temperature against seconds since start) until `until`,
+    polling every POLL_SECONDS; return the imager and, per poll, (t, CoolingDown up, verdict)."""
+    clock = [0.0]
+    monkeypatch.setattr(imagers_module.time, "monotonic", lambda: clock[0])
+    backend = _Curve(curve, clock, set_point)
+    imager = _imager(backend)
+    imager.start_cooling_down()
+    trace = []
+
+    def sleep(_s):
+        trace.append((clock[0], imager.is_active(ImagerActivities.CoolingDown), imager.cooler_reached_set_point))
+        clock[0] += POLL_SECONDS
+        if clock[0] > until:
+            backend.connected = False
+
+    monkeypatch.setattr(imagers_module.time, "sleep", sleep)
+    _NoThread.started[0]()
+    return imager, trace
+
+
+def _released_at(trace) -> float | None:
+    return next((t for t, cooling, _ in trace if not cooling), None)
+
+
+class TestStall:
+    """A cooler that has stopped making progress is released at once, not at the deadline."""
+
+    def test_a_flat_dead_cooler_is_released_after_the_grace_and_one_window(self, monkeypatch, caplog):
+        with caplog.at_level("WARNING"):
+            imager, trace = _watch_curve(monkeypatch, lambda _t: 30.0, until=300.0)
+
+        window = imagers_module.COOLING_STALL_WINDOW_SECONDS
+        assert _released_at(trace) == pytest.approx(2 * window, abs=POLL_SECONDS)
+        assert caplog.text.count("DEGRADED cooler=stalled temp=30.0 set-point=5.0") == 1
+        assert "rate=0.00C/min" in caplog.text
+        assert caplog.text.count("imager: cooling issue logged, proceeding with normal operation") == 1
+        assert "cooler=unreached" not in caplog.text
+        assert trace[-1][2] is False
+
+    def test_a_slow_but_steady_cooler_is_not_released_before_it_arrives(self, monkeypatch, caplog):
+        """1 C/min from 14 C reaches 6 C (set point plus tolerance) in 8 minutes."""
+        with caplog.at_level("INFO"):
+            imager, trace = _watch_curve(monkeypatch, lambda t: 14.0 - t / 60.0, until=700.0)
+
+        assert all(cooling for _, cooling, _ in trace)
+        assert "stalled" not in caplog.text and "unreached" not in caplog.text
+        assert "cooler=regulating" in caplog.text
+        assert imager.cooler_reached_set_point is True
+
+    def test_a_slow_steady_cooler_is_never_stalled_only_the_deadline_catches_it(self, monkeypatch, caplog):
+        """1 C/min from 20 C needs 14 minutes, past the deadline: the backstop, not the stall rule."""
+        with caplog.at_level("WARNING"):
+            _watch_curve(monkeypatch, lambda t: 20.0 - t / 60.0, until=700.0)
+
+        assert "cooler=stalled" not in caplog.text
+        assert caplog.text.count("DEGRADED cooler=unreached") == 1
+
+    def test_flattening_within_tolerance_is_regulating(self, monkeypatch, caplog):
+        with caplog.at_level("INFO"):
+            imager, _ = _watch_curve(monkeypatch, lambda t: max(5.8, 20.0 - t / 10.0), until=400.0)
+
+        assert "cooler=regulating" in caplog.text and "DEGRADED" not in caplog.text
+        assert imager.cooler_reached_set_point is True
+
+    def test_missing_readings_do_not_count_toward_the_window(self, monkeypatch, caplog):
+        """Every other read fails: the stall is judged on the readings there are."""
+        with caplog.at_level("WARNING"):
+            _, trace = _watch_curve(monkeypatch, lambda t: None if int(t / POLL_SECONDS) % 2 else 30.0, until=300.0)
+
+        assert caplog.text.count("DEGRADED cooler=stalled") == 1
+        assert _released_at(trace) <= imagers_module.COOLING_SLOW_WARNING_SECONDS
+
+    def test_no_readings_at_all_is_never_a_stall(self, monkeypatch, caplog):
+        with caplog.at_level("WARNING"):
+            _, trace = _watch_curve(monkeypatch, lambda _t: None, until=300.0)
+
+        assert "cooler=" not in caplog.text
+        assert all(cooling for _, cooling, _ in trace)
+
+    def test_a_late_arrival_after_a_stall_is_regulating(self, monkeypatch, caplog):
+        with caplog.at_level("INFO"):
+            imager, _ = _watch_curve(monkeypatch, lambda t: 30.0 if t < 200.0 else 5.5, until=300.0)
+
+        assert caplog.text.count("DEGRADED cooler=stalled") == 1
+        assert "cooler=regulating temp=5.5 set-point=5.0" in caplog.text
+        assert imager.cooler_reached_set_point is True
+
+    def test_a_cooler_that_flattens_short_of_the_set_point_stalls_a_window_later(self, monkeypatch, caplog):
+        """The stall is judged on the last window, not against the first reading: a fast fall
+        to 12 C, flat from 150 s, is released about a window after it flattens."""
+        with caplog.at_level("WARNING"):
+            _, trace = _watch_curve(monkeypatch, lambda t: max(12.0, 30.0 - t / 8.0), until=400.0)
+
+        window = imagers_module.COOLING_STALL_WINDOW_SECONDS
+        assert _released_at(trace) == pytest.approx(150.0 + window, abs=POLL_SECONDS)
+        assert caplog.text.count("DEGRADED cooler=stalled temp=12.0") == 1
+
+    def test_a_cooler_falling_slower_than_the_threshold_is_stalled(self, monkeypatch, caplog):
+        """0.4 C/min from 20 C: less than COOLING_STALL_MIN_DROP_DEGREES per window."""
+        with caplog.at_level("WARNING"):
+            _, trace = _watch_curve(monkeypatch, lambda t: 20.0 - 0.4 * t / 60.0, until=300.0)
+
+        assert caplog.text.count("DEGRADED cooler=stalled") == 1
+        assert "rate=-0.40C/min" in caplog.text
+        assert _released_at(trace) == pytest.approx(2 * imagers_module.COOLING_STALL_WINDOW_SECONDS, abs=POLL_SECONDS)
