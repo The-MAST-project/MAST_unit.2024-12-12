@@ -80,9 +80,11 @@ class FakeMount:
         self.events.append(("end", activity))
         self._homing_left = None
 
-    def _home_for_dance(self, *args):
-        # The real one, so the dance's homing is what these tests exercise.
-        return Mount._home_for_dance(self, *args)  # type: ignore[arg-type]
+    def _home_for_dance(self, *args, **kwargs):
+        # The real one, so the dance's homing is what these tests exercise. **kwargs because the
+        # sync-dance endpoints call it with alongside= as a keyword (the single-unit loop passes it
+        # positionally).
+        return Mount._home_for_dance(self, *args, **kwargs)  # type: ignore[arg-type]
 
     def _dance_step(self, *args, **kwargs):
         # The real one, so the dance's per-step goto/slew-wait/rest is what these tests exercise.
@@ -777,7 +779,7 @@ def test_stop_sync_dancing_clears_stops_the_mount_and_closes_the_covers():
     assert "close" in unit.covers.events
 
 
-def test_stopping_when_not_dancing_does_not_touch_the_mount():
+def test_stopping_sync_when_not_dancing_does_not_touch_the_mount():
     unit = _sync_unit(mount=FakeMount())
     asyncio.run(Unit.endpoint_stop_sync_dancing(unit))
     assert not unit.mount.aborted
