@@ -428,6 +428,67 @@ def test_a_trip_during_startup_ends_startingup_and_findinghome(clock):
     assert not stub.is_active(MountActivities.FindingHome)
 
 
+# ---- fast moves PWI4 does not report as a slew ----------------------------------------------
+#
+# An interim guard run outside the unit on mast01 tripped on "setpoint above 0.5 deg/s on two
+# reads while `is_slewing` is False" and fired twice on 29 Nov 2026, on two moves that were not
+# runaways (values from its log). That condition describes a home, so it must never be a trigger.
+
+#: 29 Nov 18:42:15, 1 s into the unit's startup home.
+STARTUP_HOME_DEGS_PER_SECOND = 18.24
+#: 29 Nov 18:51:27, a move sent to PWI4 directly, with no unit activity before it.
+EXTERNAL_MOVE_DEGS_PER_SECOND = 13.68
+COMMANDED_MOVE_SECONDS = 2 * RUNAWAY_PERSISTENCE_SECONDS
+
+
+def _commanded_move(stub: Stub, clock: FakeClock, seconds: float, speed: float, *, reverse: bool = False) -> None:
+    """Poll every 2 s with axis1 moving as commanded, `is_slewing` False; out and back if `reverse`."""
+    elapsed = 0.0
+    while elapsed < seconds:
+        velocity = -speed if reverse and elapsed >= seconds / 2 else speed
+        stub.pw._status = _pw_status(setpoint1=velocity, measured1=velocity, position1=70.0 + elapsed)
+        Mount.ontimer(stub)  # type: ignore[arg-type]
+        clock.now += 2.0
+        elapsed += 2.0
+
+
+def test_a_startup_home_does_not_trip(clock):
+    stub = Stub()
+    stub.start_activity(MountActivities.StartingUp)
+    stub.start_activity(MountActivities.FindingHome)
+
+    _commanded_move(stub, clock, COMMANDED_MOVE_SECONDS, STARTUP_HOME_DEGS_PER_SECOND, reverse=True)
+
+    assert stub.connected
+    assert stub.calls == []
+    assert stub._runaway is None
+    assert stub.is_active(MountActivities.FindingHome)
+
+
+def test_a_move_commanded_in_pwi4_outside_the_unit_does_not_trip(clock):
+    stub = Stub()
+
+    _commanded_move(stub, clock, COMMANDED_MOVE_SECONDS, EXTERNAL_MOVE_DEGS_PER_SECOND)
+
+    assert stub.connected
+    assert stub.calls == []
+    assert stub._runaway is None
+
+
+def test_a_swing_after_a_home_trips_counting_from_the_end_of_the_home(clock):
+    stub = Stub()
+    stub.start_activity(MountActivities.StartingUp)
+    stub.start_activity(MountActivities.FindingHome)
+    _commanded_move(stub, clock, COMMANDED_MOVE_SECONDS, STARTUP_HOME_DEGS_PER_SECOND, reverse=True)
+    assert stub.calls == []
+
+    _swing(stub, clock, seconds=RUNAWAY_PERSISTENCE_SECONDS + 2, measured1=STARTUP_HOME_DEGS_PER_SECOND)
+
+    assert stub.calls == ["disconnect(latched=True)", "unit.abort"]
+    assert stub._runaway is not None
+    assert RUNAWAY_PERSISTENCE_SECONDS <= stub._runaway.at_rest_for_seconds <= LATEST_TRIP_SECONDS
+
+
 # ---- reporting and clearing -----------------------------------------------------------------
 
 
