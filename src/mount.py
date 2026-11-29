@@ -30,6 +30,8 @@ from common.parsers import (
     sexagesimal_hours_to_decimal,
 )
 from common.utils import RepeatTimer, caller_name, function_name, time_stamp
+from failure_streaks import FailureStreaks
+from imagers.usb_link import DEGRADED_TAG
 from PlaneWave import pwi4_client
 
 if TYPE_CHECKING:
@@ -47,6 +49,26 @@ FINDING_HOME_CEILING_SECONDS = 120
 #: An axis whose measured velocity is below this (deg/s) counts as stopped. Homing peaks at
 #: 20 deg/s; a stopped axis reads ~0.001 (mast00, 2026-10-12).
 AXIS_AT_REST_DEGS_PER_SECOND = 0.01
+
+# The runaway guard (MAST_unit#435). PROVISIONAL, all three: chosen by replaying Oren Ironi's
+# 2 Hz PWI4 recordings of mast01, 26-28 Nov 2026 (tests/test_mount_runaway.py), and still to be
+# measured on a unit, including a mount/stop and a /unit/abort mid-slew.
+#
+#: A setpoint velocity below this (deg/s) counts as "commanded to stay put". Admits sidereal
+#: tracking (0.004) and the near-zero setpoints PWI4 reported during a goto sent into a swing
+#: (0.0003-0.03).
+RUNAWAY_SETPOINT_AT_REST_DEGS_PER_SECOND = 0.05
+
+#: How long the setpoint must have stayed below that before motion counts as a runaway.
+#: Normal end-of-move ringing (up to +-3 deg) was down to 0.07 deg/s or less 6 s after the
+#: setpoint reached 0; homing passes through 0 only at its reversals.
+RUNAWAY_PERSISTENCE_SECONDS = 8.0
+
+#: An axis faster than this (deg/s) once the persistence time is up has run away. The
+#: recorded runaways moved at 7-28 deg/s; every normal case was 0.07 or below by then.
+RUNAWAY_SPEED_DEGS_PER_SECOND = 1.0
+
+RUNAWAY_KEY = "mount-runaway"
 
 # class SpiralSettings(BaseModel):
 #     x: float
@@ -175,6 +197,88 @@ class AlongsideHoming:
     progress: Callable[[], tuple[bool, str | None]]
 
 
+@dataclass(frozen=True)
+class AxisReading:
+    """One axis as one poll of PWI4 saw it. A PWI4 older than 4.0.13 reports neither velocity, and
+    an axis with no setpoint is never judged, so the guard is inert there."""
+
+    setpoint: float | None  #: deg/s
+    measured: float | None  #: deg/s
+    position: float  #: deg
+
+
+class SpeedSource(StrEnum):
+    """Where a runaway's speed came from; the value is the log token."""
+
+    MeasuredVelocity = "measured-velocity"
+    PositionChange = "position-change"
+
+
+@dataclass(frozen=True)
+class RunawayTrip:
+    axis: int
+    speed_degs_per_second: float
+    source: SpeedSource
+    at_rest_for_seconds: float  #: how long the setpoint had been at rest
+
+    def reason(self) -> str:
+        return (
+            f"runaway: axis{self.axis} moved at {self.speed_degs_per_second:.2f} deg/s ({self.source}) "
+            f"with its setpoint at rest for {self.at_rest_for_seconds:.1f}s; disconnected"
+        )
+
+    def verdict(self) -> str:
+        return (
+            f"{RUNAWAY_KEY}=axis{self.axis} speed={self.speed_degs_per_second:.2f}deg/s "
+            f"source={self.source} at-rest-for={self.at_rest_for_seconds:.1f}s"
+        )
+
+
+class RunawayDetector:
+    """An axis that keeps moving after it was commanded to stop (MAST_unit#435).
+
+    After a home on mast01 (Nov 2026) axis1 swung about its setpoint at up to 28 deg/s while
+    PWI4 reported setpoint velocity 0, `is_slewing` False and RMS error 0: only the measured
+    velocity and the position showed it. Fed one poll at a time by `Mount.ontimer`.
+
+    Speed is PWI4's measured velocity when it reports one, else the position change since the
+    previous poll. Measured first because it is instantaneous: a short slew finished between
+    two polls shows as a position change, not as motion now. The client reports the measured
+    velocity whenever it reports the setpoint (both arrived in PWI4 4.0.13), so the position
+    path is unreachable on the fleet today; kept PROVISIONALLY, see MAST_unit#435's PR.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self._at_rest_since: list[float | None] = [None, None]
+        self._previous: list[tuple[float, float] | None] = [None, None]
+
+    def observe(self, now: float, axes: Sequence[AxisReading]) -> RunawayTrip | None:
+        trip = None
+        for n, axis in enumerate(axes):
+            previous, self._previous[n] = self._previous[n], (now, axis.position)
+            if axis.setpoint is None or abs(axis.setpoint) >= RUNAWAY_SETPOINT_AT_REST_DEGS_PER_SECOND:
+                self._at_rest_since[n] = None
+                continue
+            since = self._at_rest_since[n]
+            if since is None:
+                self._at_rest_since[n] = now
+                continue
+            if trip is not None or now - since < RUNAWAY_PERSISTENCE_SECONDS:
+                continue
+            if axis.measured is not None:
+                speed, source = abs(axis.measured), SpeedSource.MeasuredVelocity
+            elif previous is not None and now > previous[0]:
+                speed, source = abs(axis.position - previous[1]) / (now - previous[0]), SpeedSource.PositionChange
+            else:
+                continue
+            if speed > RUNAWAY_SPEED_DEGS_PER_SECOND:
+                trip = RunawayTrip(axis=n, speed_degs_per_second=speed, source=source, at_rest_for_seconds=now - since)
+        return trip
+
+
 #: How long after a goto `Slewing` may end without PWI4 having been seen slewing. Before it,
 #: quiet axes mean "not started yet", not "arrived": the timer's first read after an alt/az
 #: goto ended `Slewing` 0.03 s in on mast07 (2026-11-23), before the mount had moved.
@@ -269,7 +373,12 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
         #
         self.guide_rate_degs_per_second = self.default_guide_rate_degs_per_second
         self.guide_rate_degs_per_ms = self.guide_rate_degs_per_second / 1000
-        self.timer: RepeatTimer = RepeatTimer(2, function=self.ontimer)
+        self._runaway_detector = RunawayDetector()
+        # Set by a runaway trip, cleared only by a home that ends at rest. In memory: a service
+        # restart clears it (PROVISIONAL, MAST_unit#435).
+        self._runaway: RunawayTrip | None = None
+        self._ontimer_failures = FailureStreaks()
+        self.timer: RepeatTimer = RepeatTimer(2, function=self._ontimer_guarded)
         self.timer.name = "mount-timer-thread"
         self.timer.start()
 
@@ -313,6 +422,7 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
     @connected.setter
     def connected(self, value):  # noqa: C901
         self.errors = []
+        self._runaway_detector.reset()
         if not self.is_on():
             self.errors.append("not powered")
             return
@@ -480,6 +590,19 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
             self.pw.mount_find_home()
         return CanonicalResponse_Ok
 
+    def _ontimer_guarded(self) -> None:
+        """The mount timer's function. `RepeatTimer.run` has no try, so one exception out of
+        `ontimer` (a PWI4 or ASCOM read failing) would end the poll, and the runaway guard with
+        it, for the rest of the process."""
+        try:
+            self.ontimer()
+        except Exception:
+            if self._ontimer_failures.begins("ontimer"):
+                logger.exception("mount ontimer failed; polling continues, repeats not logged")
+            return
+        if self._ontimer_failures.ends("ontimer"):
+            logger.info("mount ontimer recovered")
+
     def ontimer(self):
         if self.unit.unit_shutdown_event.is_set():
             self.timer.cancel()
@@ -491,9 +614,13 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
             # clear its own flags before returning rather than declaring an activity for
             # `ontimer` to finish -- which is what `shutdown()` was doing wrong, and what
             # made `ShuttingDown` unclearable (MAST_unit#193, #253).
+            self._runaway_detector.reset()
             return
 
         status = self.pw.status()
+
+        if self._trip_if_running_away(status):
+            return
 
         was_moving = self.is_moving
         assert status.mount is not None
@@ -526,6 +653,60 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
             self.target = None
 
         self._end_abort_when_at_rest(status)
+
+    def _trip_if_running_away(self, status) -> bool:
+        """Take a runaway mount out of motion and out of service; True if it tripped.
+
+        The order is PROVISIONAL (MAST_unit#435). Disconnecting disables both axes, which
+        stopped the swing every time it was tried; on 26 Nov `mount/abort` and `/unit/abort` did
+        not, as a stop commands the zero setpoint the axis already had. The unit's abort then unwinds
+        acquisition, autofocus, guiding and exposures. Last, every mount flag comes down:
+        `Mount.abort` raises `Aborting` for this poll to end, and the poll returns early
+        from now on (MAST_unit#253).
+        """
+        axes = (status.mount.axis0, status.mount.axis1)  # type: ignore
+        trip = self._runaway_detector.observe(
+            time.monotonic(),
+            [
+                AxisReading(
+                    setpoint=axis.setpoint_velocity_degs_per_sec,
+                    measured=axis.measured_velocity_degs_per_sec,
+                    position=axis.position_degs,
+                )
+                for axis in axes
+            ],
+        )
+        if trip is None:
+            return False
+
+        self._runaway = trip
+        logger.warning(f"{DEGRADED_TAG} {trip.verdict()} disconnecting the mount and aborting the unit")
+        try:
+            try:
+                self.disconnect()
+            except Exception:  # noqa: BLE001 -- a failed disconnect must not skip the abort
+                logger.exception("runaway: disconnecting the mount failed")
+            self._report_axes_still_enabled()
+            try:
+                self.unit.abort()
+            except Exception:  # noqa: BLE001 -- nor skip ending the mount's flags
+                logger.exception("runaway: aborting the unit failed")
+        finally:
+            self._end_every_activity()
+            self._runaway_detector.reset()
+        return True
+
+    def _report_axes_still_enabled(self) -> None:
+        """The connected setter logs and swallows a PWI4 failure, so read back what the disconnect did."""
+        try:
+            st = self.pw.status()
+            enabled = [n for n, axis in enumerate((st.mount.axis0, st.mount.axis1)) if axis.is_enabled]  # type: ignore
+        except Exception:  # noqa: BLE001 -- the check must not skip ending the mount's flags
+            logger.exception("runaway: could not read the axes back after the disconnect")
+            return
+        if enabled:
+            names = ", ".join(f"axis{n}" for n in enabled)
+            logger.error(f"runaway: {names} still enabled after the disconnect; it may still be moving")
 
     def _start_slewing(self) -> None:
         """Raise `Slewing` for a goto about to be sent, and restart the evidence that it began."""
@@ -600,13 +781,14 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
         measured = [axis.measured_velocity_degs_per_sec for axis in axes]
         slewing = bool(status.mount.is_slewing)  # type: ignore
 
+        at_rest = False
         if None in setpoints or None in measured:
             if not self._warned_no_axis_velocities:
                 logger.warning("PWI4 reports no axis velocities; ending FindingHome on `is_slewing` alone")
                 self._warned_no_axis_velocities = True
             homed = not slewing
         else:
-            homed = (
+            homed = at_rest = (
                 not slewing
                 and all(setpoint == 0.0 for setpoint in setpoints)
                 and all(abs(velocity) < AXIS_AT_REST_DEGS_PER_SECOND for velocity in measured)
@@ -619,6 +801,11 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
                 f"FindingHome not at rest after {elapsed:.0f}s "
                 f"(setpoints={setpoints}, measured={measured}, is_slewing={slewing}); ending it anyway"
             )
+
+        if at_rest:
+            # Only a home seen to end at rest clears a runaway trip (PROVISIONAL, MAST_unit#435).
+            self._runaway = None
+            logger.info(f"{RUNAWAY_KEY}=at-rest home-ended-after={elapsed:.1f}s")
 
         self.end_activity(MountActivities.FindingHome)
         self.target = None
@@ -1322,6 +1509,7 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
         st = self.pw.status()
         return all(
             [
+                self._runaway is None,
                 self.is_on(),
                 self.detected,
                 self.connected,
@@ -1342,6 +1530,8 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
         st = self.pw.status()
         label = f"{self.name}"
         ret = []
+        if self._runaway is not None:
+            ret.append(f"{label}: {self._runaway.reason()}")
         if not self.is_on():
             ret.append(f"{label}: not powered")
         elif not self.detected:
