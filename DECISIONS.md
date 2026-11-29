@@ -2,6 +2,36 @@
 
 ---
 
+## [2026-11-29] A cooler that cannot reach its set point is a degradation, not a hang
+
+**Why:** mast04's guide camera has a broken sensor that sits near 30 C against a 5.0 C set point.
+The cool-down watcher logged `DEGRADED cooler=unreached` after 900 s and kept `CoolingDown` up
+for the rest of the session, so the imager and the unit read not operational at every service
+start. On 2026-11-26 and 2026-11-27 a hand patch on the unit skipped the wait so mast04 could
+observe. MAST_unit#436.
+
+**What:** after the `unreached` verdict, `do_cool_down` logs `imager: cooling issue logged,
+proceeding with normal operation` and ends `CoolingDown`; the cooler stays on. A sensor that
+reaches the set point still holds the imager until it does: the full wait on a working camera
+is kept for consistent frames (team decision, 2026-11-29). The verdict needs a reading from the
+same poll, so a stale reading cannot release the imager, and it no longer shares its once-only
+flag with the no-reading warning, which had suppressed it. After the release the watcher keeps
+reading the camera, and a sensor that gets there late is logged `cooler=regulating`. Each
+cool-down has a token, so a watcher whose cool-down was ended (cooler off, disconnect) or
+replaced stops instead of applying its deadline to the next one, and a re-arm of a cooler whose
+cool-down is still watched (a re-run `startup`, PHD2's guide-path re-arm) does not start another
+900 s wait. The latest verdict is kept on the imager (`cooler_reached_set_point`, cleared when
+the cooler is switched off) and every frame carries it as `COOLOK` (`imaging.fits_cards`, on
+both the PHD2 and the ZWO/ASCOM write paths), beside the existing `CCD-TEMP` and `SET-TEMP`.
+
+**Implications:** a unit with a dead cooler is operational 15 minutes after start, and its frames
+say they were taken warm. After a release the watcher polls the camera for the rest of the
+session, at `imager.temp_check_interval`. An earlier suggestion to become operational at
+10-15 C, above the set point, was considered and set aside. `COOLOK` reflects the cool-down's
+verdict; regulation lost after it is still MAST_unit#375.
+
+---
+
 ## [2026-11-16] Each kept solve leaves a star map: the stars it extracted and the stars it used
 
 **Why:** the unit kept only the solved FITS, so nothing showed which stars astrometry.net found or
