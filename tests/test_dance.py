@@ -443,8 +443,8 @@ def test_the_style_chooses_the_figure():
 
 def test_an_unknown_style_is_refused_and_nothing_starts():
     unit = FakeUnit()
-    response = _start(unit, "macarena")
-    assert response.failed and "alto, foxtrot, waltz" in response.errors[0]
+    response = _start(unit, "fandango")
+    assert response.failed and "alto, foxtrot, macarena, waltz" in response.errors[0]
     assert UnitActivities.Dancing not in unit.flags
     assert unit.mount.paths == []
 
