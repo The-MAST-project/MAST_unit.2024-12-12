@@ -74,7 +74,11 @@ def _valid_samples(result: PS3FocusAnalysisResult | None) -> list[tuple[float, f
     return sorted(
         (s.focus_position, s.star_rms_diameter_pixels)
         for s in result.focus_samples or []
-        if s.is_valid and s.focus_position is not None and s.star_rms_diameter_pixels
+        if s.is_valid
+        and s.focus_position is not None
+        and s.star_rms_diameter_pixels is not None
+        and math.isfinite(s.star_rms_diameter_pixels)
+        and s.star_rms_diameter_pixels > 0
     )
 
 

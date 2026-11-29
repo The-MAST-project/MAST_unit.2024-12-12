@@ -184,6 +184,14 @@ SOLVED = [
     ),
 ]
 
+# The recorded fits whose smallest stars sat at a sweep edge, and which way the next sweep
+# moves; every other fit in SOLVED brackets focus and stays put.
+SHIFT_AFTER_SOLVED = {
+    "mast01 2026-11-26 0001": +1,
+    "mast01 2026-09-14 0001": +1,
+    "mast01 2026-09-14 0004": -1,
+}
+
 # (run, expected shift of the next sweep, [(position, rms diameter px or None), ...])
 UNSOLVED = [
     (
@@ -277,15 +285,18 @@ class TestTheNextSweepMovesTowardFocus:
         assert sweep_shift(_unsolved(rows)) == shift
 
     @pytest.mark.parametrize(
-        ("vertex", "tolerance", "rows", "trusted"),
-        [pytest.param(v, t, rows, trusted, id=run) for run, trusted, v, t, rows in SOLVED],
+        ("vertex", "tolerance", "rows", "shift"),
+        [pytest.param(v, t, rows, SHIFT_AFTER_SOLVED.get(run, 0), id=run) for run, _, v, t, rows in SOLVED],
     )
-    def test_stays_put_once_focus_is_bracketed(self, vertex, tolerance, rows, trusted):
-        result = _result(vertex, tolerance, rows)
-        diameters = [d for _, d in sorted(rows)]
-        smallest_at_an_edge = min(diameters) in (diameters[0], diameters[-1])
+    def test_after_a_recorded_fit(self, vertex, tolerance, rows, shift):
+        assert sweep_shift(_result(vertex, tolerance, rows)) == shift
 
-        assert (sweep_shift(result) != 0) == smallest_at_an_edge
+    def test_a_nan_diameter_is_not_a_sample(self):
+        """A NaN would make the smallest-sample index depend on where it sits in the sweep."""
+        rows = [(25000, math.nan), (25050, 16.0), (25100, 15.0), (25150, 15.5), (25200, math.nan)]
+
+        assert sweep_shift(_unsolved(rows)) == 0
+        assert focus_solution_problem(_result(25100, 50.0, rows)) is None
 
     def test_no_result(self):
         assert sweep_shift(None) == 0

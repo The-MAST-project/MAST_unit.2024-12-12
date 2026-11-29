@@ -1307,12 +1307,9 @@ class Unit(Component, OpmodeBase):
                     def _save_known_as_good_position(conf: UnitConfig) -> None:
                         conf.focuser.known_as_good_position = best_position
 
-                    # Only the write is guarded. This `try` used to wrap the retry
-                    # decision below as well, which was harmless while `set_unit` logged
-                    # and returned on failure -- but it now raises (a lost focus position
+                    # Only the write is guarded: `update_unit` raises (a lost focus position
                     # is worth reporting), and refuses outright while the configuration is
-                    # degraded. Leaving the retry inside would mean a unit that cannot
-                    # reach its controller also silently stops retrying autofocus.
+                    # degraded, and that must not skip the tolerance warning below.
                     try:
                         # update_unit, not set_unit: it mutates a private copy. Editing
                         # what unit_conf returns would change the model every other

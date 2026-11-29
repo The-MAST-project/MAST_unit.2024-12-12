@@ -22,7 +22,9 @@ focus). Retries re-ran the identical sweep, so a try that missed focus missed it
   that bracketed focus but was rejected keeps its center.
 - `start_autofocus` defaults `ticks_per_step` and `number_of_images` to the unit's
   `autofocus.spacing` and `autofocus.images`; the hard-coded 50 and 5 hid them.
-- The PWI4 autofocus completion warns on `max_tolerance` instead of restarting PWI4.
+- The PWI4 autofocus completion path is dormant: `start_pwi4_autofocus` has no caller on `main`
+  now that its only one, the tolerance retry, is gone. It is kept, and edited only to stay
+  consistent: it warns on `max_tolerance` instead of restarting PWI4. No unit behavior changes.
 
 **Implications:** a unit whose configured sweep is too narrow to bracket focus now walks toward
 it within `max_tries` instead of failing in place; a run that does not bracket still fails and
