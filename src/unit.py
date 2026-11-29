@@ -245,6 +245,11 @@ def _expose_record_name(latest: LatestExposure) -> str:
     return f"expose-{stamp}.json"
 
 
+def _flag_name(flag: UnitActivities) -> str:
+    """A single activity member's name -- every flag in the abort/busy tuples has one."""
+    return flag.name or str(flag)
+
+
 def _move_covers(covers: Covers, direction: str) -> str | None:
     """Start the covers opening or closing (`direction`); why they could not, or None."""
     try:
@@ -723,7 +728,7 @@ class Unit(Component, OpmodeBase):
 
     def _unsettled_by_abort(self) -> list[str]:
         """What an abort has not yet stopped: the unit's work flags, and component `Aborting`s."""
-        remaining = [flag.name for flag in _ABORTABLE_WORK if self.is_active(flag)]
+        remaining = [_flag_name(flag) for flag in _ABORTABLE_WORK if self.is_active(flag)]
         for comp in self.components:
             flag = self._component_flag(comp, "Aborting")
             if flag is not None and comp.is_active(flag):
@@ -2049,7 +2054,7 @@ class Unit(Component, OpmodeBase):
         if self.is_active(UnitActivities.Dancing):
             return CanonicalResponse(errors=[f"{op}: already dancing"])
         in_the_way = (*_ABORTABLE_WORK, UnitActivities.Aborting)
-        busy = [flag.name for flag in in_the_way if flag is not UnitActivities.Dancing and self.is_active(flag)]
+        busy = [_flag_name(flag) for flag in in_the_way if flag is not UnitActivities.Dancing and self.is_active(flag)]
         if busy:
             return CanonicalResponse(errors=[f"{op}: not while the unit is busy: {', '.join(busy)}"])
         try:
@@ -2073,13 +2078,14 @@ class Unit(Component, OpmodeBase):
         op = function_name()
         closing_began = False
 
-        def began_closing() -> str | None:
-            nonlocal closing_began
-            closing_began = True
-            return _move_covers(covers, "close")
-
         opening = closing = None
         if covers is not None:
+
+            def began_closing() -> str | None:
+                nonlocal closing_began
+                closing_began = True
+                return _move_covers(covers, "close")
+
             opening = AlongsideHoming(
                 "opening the covers",
                 start=lambda: _move_covers(covers, "open"),
@@ -2179,7 +2185,7 @@ class Unit(Component, OpmodeBase):
         if self._sync_dancing:
             return CanonicalResponse(errors=[f"{op}: already in a synchronized dance"])
         in_the_way = (*_ABORTABLE_WORK, UnitActivities.Aborting)
-        busy = [flag.name for flag in in_the_way if flag is not UnitActivities.SyncDancing and self.is_active(flag)]
+        busy = [_flag_name(flag) for flag in in_the_way if flag is not UnitActivities.SyncDancing and self.is_active(flag)]
         if busy:
             return CanonicalResponse(errors=[f"{op}: not while the unit is busy: {', '.join(busy)}"])
         try:
