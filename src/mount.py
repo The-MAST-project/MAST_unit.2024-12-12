@@ -1504,12 +1504,13 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
         self,
         when: str,
         keep_going: Callable[[], bool],
-        timeout_seconds: float,
-        poll_seconds: float,
+        timeout_seconds: float = DANCE_HOME_TIMEOUT_SECONDS,
+        poll_seconds: float = DANCE_POLL_SECONDS,
         alongside: AlongsideHoming | None = None,
     ) -> str | None:
         """Home the mount `when` ("before"/"after") the dance, with `alongside` if given; None once
-        both are done or the dance was stopped, else why not.
+        both are done or the dance was stopped, else why not. The homing half of a dance, called by
+        `dance_alt_az` and, on its own, by the unit's `sync_dancing_start`/`sync_dancing_end`.
 
         Waits on `FindingHome`, which `find_home` raises and `ontimer` ends once PWI4 has
         finished and the axes are at rest -- the homing's own completion signal, not
