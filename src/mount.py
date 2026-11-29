@@ -16,6 +16,7 @@ from common.activities import MountActivities
 from common.ascom import AscomDispatcher, ascom_run
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.const import Const
+from common.dance import DEFAULT_STYLE, Step, dance_path
 from common.dlipowerswitch import OutletDomain, SwitchedOutlet
 from common.endpoints import Completion, Tier, add_api_route, endpoint, register_component_endpoints
 from common.interfaces.components import Component
@@ -29,7 +30,6 @@ from common.parsers import (
     sexagesimal_hours_to_decimal,
 )
 from common.utils import RepeatTimer, caller_name, function_name, time_stamp
-from dance import DEFAULT_STYLE, Step, dance_path
 from PlaneWave import pwi4_client
 
 if TYPE_CHECKING:
@@ -1429,38 +1429,75 @@ class Mount(Component, SwitchedOutlet, AscomDispatcher):
         for number, (alt, az) in enumerate(path, 1):
             if not keep_going():
                 return None
-            logger.info(f"{op}: step {number}/{len(path)}: alt={alt:g} az={az:g}")
-            before = self.axis_positions()
-            response = self.goto_alt_az(alt, az)
-            if response.failed:
-                return f"{op}: step {number} (alt={alt:g}, az={az:g}) refused: {'; '.join(response.errors or [])}"
-            # The slew has to be seen to start before is_slewing=False means it ended.
-            grace_end = time.monotonic() + start_grace_seconds
-            while not self.is_slewing and time.monotonic() < grace_end and keep_going():
-                time.sleep(min(poll_seconds, 0.5))
-            deadline = time.monotonic() + slew_timeout_seconds
-            while self.is_slewing and keep_going():
-                if time.monotonic() >= deadline:
-                    report = self.axes_report()
-                    self.stop_slew()
-                    return (
-                        f"{op}: step {number} (alt={alt:g}, az={az:g}) still slewing after "
-                        f"{slew_timeout_seconds:.0f} s, mount stopped: {report}"
-                    )
-                time.sleep(poll_seconds)
-            after = self.axis_positions()
-            if before and after:
-                moves = ", ".join(f"axis{i} {b:.4f} -> {a:.4f}" for i, (b, a) in enumerate(zip(before, after, strict=False)))
-                logger.info(f"{op}: step {number} done: {moves}; {self.axes_report()}")
-            rest_end = time.monotonic() + rest_seconds
-            while time.monotonic() < rest_end and keep_going():
-                time.sleep(min(poll_seconds, 0.5))
+            error = self._dance_step(
+                op,
+                number,
+                len(path),
+                alt,
+                az,
+                keep_going,
+                slew_timeout_seconds=slew_timeout_seconds,
+                start_grace_seconds=start_grace_seconds,
+                rest_seconds=rest_seconds,
+                poll_seconds=poll_seconds,
+            )
+            if error:
+                return error
         if not keep_going():
             return None
         error = self._home_for_dance("after", keep_going, home_timeout_seconds, poll_seconds, alongside_last_homing)
         if error:
             return error
         logger.info(f"{op}: done dancing")
+        return None
+
+    def _dance_step(
+        self,
+        op: str,
+        number: int,
+        total: int,
+        alt: float,
+        az: float,
+        keep_going: Callable[[], bool],
+        *,
+        slew_timeout_seconds: float = DANCE_SLEW_TIMEOUT_SECONDS,
+        start_grace_seconds: float = DANCE_SLEW_START_GRACE_SECONDS,
+        rest_seconds: float = DANCE_REST_SECONDS,
+        poll_seconds: float = DANCE_POLL_SECONDS,
+    ) -> str | None:
+        """One dance step: goto `(alt, az)`, wait the slew out, then rest. Returns None when the step
+        was taken or `keep_going` ended it mid-step (the caller's next `keep_going` check stops the
+        dance), else the reason it failed: a goto the mount refused, or a slew still running after
+        `slew_timeout_seconds` (which is then stopped). `op` names the caller in the log and error text,
+        so it reads the same whether the single-unit loop (`dance_alt_az`) or a `sync_dancing_step`
+        drives the step. Checks `keep_going` during the slew and the rest, so a stop is heard within a
+        poll. The atom shared by the single-unit dance and control's synchronized dancing (Phase 0)."""
+        logger.info(f"{op}: step {number}/{total}: alt={alt:g} az={az:g}")
+        before = self.axis_positions()
+        response = self.goto_alt_az(alt, az)
+        if response.failed:
+            return f"{op}: step {number} (alt={alt:g}, az={az:g}) refused: {'; '.join(response.errors or [])}"
+        # The slew has to be seen to start before is_slewing=False means it ended.
+        grace_end = time.monotonic() + start_grace_seconds
+        while not self.is_slewing and time.monotonic() < grace_end and keep_going():
+            time.sleep(min(poll_seconds, 0.5))
+        deadline = time.monotonic() + slew_timeout_seconds
+        while self.is_slewing and keep_going():
+            if time.monotonic() >= deadline:
+                report = self.axes_report()
+                self.stop_slew()
+                return (
+                    f"{op}: step {number} (alt={alt:g}, az={az:g}) still slewing after "
+                    f"{slew_timeout_seconds:.0f} s, mount stopped: {report}"
+                )
+            time.sleep(poll_seconds)
+        after = self.axis_positions()
+        if before and after:
+            moves = ", ".join(f"axis{i} {b:.4f} -> {a:.4f}" for i, (b, a) in enumerate(zip(before, after, strict=False)))
+            logger.info(f"{op}: step {number} done: {moves}; {self.axes_report()}")
+        rest_end = time.monotonic() + rest_seconds
+        while time.monotonic() < rest_end and keep_going():
+            time.sleep(min(poll_seconds, 0.5))
         return None
 
     def _home_for_dance(
