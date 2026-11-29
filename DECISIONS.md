@@ -33,7 +33,10 @@ both the PHD2 and the ZWO/ASCOM write paths), beside the existing `CCD-TEMP` and
 60 s grace, then one 60 s window), and its frames say they were taken warm. The 600 s backstop catches a cooler that
 keeps falling fast enough not to stall but has still not arrived (1 C/min from 20 C). Healthy units reached 5 C in
 0-170 s over 2026-10-19 to 2026-11-28 (mast01-03 and mast05, about 90 starts). The stall
-constants are provisional, to be tuned from measured cooling curves. A cooler released warm
+constants were checked on cold starts of mast01-05 on 2026-11-29 (5 C set point): healthy
+coolers fell 3.7-4.2 C/min and arrived at 148-151 s; mast01 (bottoms at 9.0 C) stalled at 329 s
+and mast04 (flat near 32 C) at 197 s. The sensor reads in steps of about 0.4 C, so 0.5 C is the
+floor for the drop. A cooler released warm
 logs `cooler=regulating` if it gets there later, and `COOLOK` turns `T`. After a release the watcher polls the camera for the rest of the
 session, at `imager.temp_check_interval`. An earlier suggestion to become operational at
 10-15 C, above the set point, was considered and set aside. `COOLOK` reflects the cool-down's

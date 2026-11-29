@@ -536,3 +536,12 @@ class TestStall:
         assert caplog.text.count("DEGRADED cooler=stalled") == 1
         assert "rate=-0.40C/min" in caplog.text
         assert _released_at(trace) == pytest.approx(2 * imagers_module.COOLING_STALL_WINDOW_SECONDS, abs=POLL_SECONDS)
+
+    def test_a_flat_cooler_wobbling_by_one_reading_step_is_stalled(self, monkeypatch, caplog):
+        """The sensor reads in steps of about 0.4 C (mast01-05, 2026-11-29): a flat sensor
+        ticking between two steps is not cooling."""
+        with caplog.at_level("WARNING"):
+            _, trace = _watch_curve(monkeypatch, lambda t: 32.3 if int(t / POLL_SECONDS) % 3 else 31.9, until=300.0)
+
+        assert caplog.text.count("DEGRADED cooler=stalled") == 1
+        assert _released_at(trace) <= 3 * imagers_module.COOLING_STALL_WINDOW_SECONDS

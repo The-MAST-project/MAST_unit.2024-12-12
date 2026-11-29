@@ -39,7 +39,12 @@ COOLING_SLOW_WARNING_SECONDS: float = 600.0
 #: then logs `DEGRADED cooler=stalled` and the imager becomes operational: a cooler that has
 #: stopped making progress is a logged degradation, not a wait. Readings in the first window
 #: after the cooler comes on are not judged (the curve may still be turning over), so a dead
-#: cooler is released after about two windows. Provisional values, to be tuned from cooling curves.
+#: cooler is released after about two windows.
+#:
+#: Checked against cold starts on mast01-05 (2026-11-29, 5 C set point): healthy coolers fall
+#: 3.7-4.2 C/min until within tolerance, so 0.5 C/min has a wide margin. The sensor reads in
+#: steps of about 0.4 C, so the drop must stay above one step, or a flat sensor that ticks down
+#: once would count as progress; 0.5 is the floor.
 COOLING_STALL_WINDOW_SECONDS: float = 60.0
 COOLING_STALL_MIN_DROP_DEGREES: float = 0.5
 
