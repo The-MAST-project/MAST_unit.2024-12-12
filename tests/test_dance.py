@@ -57,6 +57,7 @@ class FakeMount:
         self._left = 0
         self._homing_left: int | None = None
         self.gotos = []
+        self.aborted = False
 
     def find_home(self):
         self.events.append(("home",))
@@ -79,9 +80,11 @@ class FakeMount:
         self.events.append(("end", activity))
         self._homing_left = None
 
-    def _home_for_dance(self, *args):
-        # The real one, so the dance's homing is what these tests exercise.
-        return Mount._home_for_dance(self, *args)  # type: ignore[arg-type]
+    def _home_for_dance(self, *args, **kwargs):
+        # The real one, so the dance's homing is what these tests exercise. **kwargs because the
+        # sync-dance endpoints call it with alongside= as a keyword (the single-unit loop passes it
+        # positionally).
+        return Mount._home_for_dance(self, *args, **kwargs)  # type: ignore[arg-type]
 
     def _dance_step(self, *args, **kwargs):
         # The real one, so the dance's per-step goto/slew-wait/rest is what these tests exercise.
@@ -112,6 +115,10 @@ class FakeMount:
 
     def stop_slew(self):
         self.events.append(("stop",))
+
+    def abort(self):
+        self.aborted = True
+        self.events.append(("abort",))
 
 
 def _walk(mount, path, keep_going=lambda: True, **kw):
@@ -280,6 +287,9 @@ class FakeUnit:
         self.mount = mount if mount is not None else FakeDancingMount()
         self.covers = covers if covers is not None else FakeCovers()
         self.details = None
+        self._sync_dancing = False
+        self._sync_dance_covers = None
+        self._sync_dance_step = 0
 
     def is_active(self, flag):
         return flag in self.flags
@@ -300,6 +310,11 @@ class FakeUnit:
         return self.covers
 
     do_dance = Unit.do_dance
+    # The real staged-dance machinery, so the sync-dance endpoints are what these tests exercise.
+    _sync_stage_running = Unit._sync_stage_running
+    _require_in_sync_dance = Unit._require_in_sync_dance
+    _run_sync_stage = Unit._run_sync_stage
+    do_sync_dance_stage = Unit.do_sync_dance_stage
 
 
 class FakeCovers:
@@ -626,3 +641,159 @@ def test_the_last_homing_runs_its_work_alongside():
     last, last_calls = _alongside(what="closing the covers")
     assert _walk(mount, dance_path("waltz"), alongside_first_homing=first, alongside_last_homing=last) is None
     assert first_calls["start"] == 1 and last_calls["start"] == 1
+
+
+# ------------------------------------------------------------ synchronized dancing (the staged API)
+# Control sequences the stages; a unit performs one at a time. Each endpoint raises SyncDancing before
+# it answers and the stage clears it when done (control's barrier). These drive the real endpoints and
+# the real Mount._home_for_dance / Mount._dance_step through a FakeMount, waiting for the flag to clear.
+
+
+def _sync_unit(mount=None, covers=None, busy=()):
+    return FakeUnit(mount=mount if mount is not None else FakeMount(), covers=covers, busy=busy)
+
+
+def _start_sync(unit, covers=False):
+    return Unit.endpoint_sync_dancing_start(unit, covers=covers)
+
+
+def _step_sync(unit, alt, az):
+    return Unit.endpoint_sync_dancing_step(unit, alt=alt, az=az)
+
+
+def _end_sync(unit, covers=False):
+    return Unit.endpoint_sync_dancing_end(unit, covers=covers)
+
+
+def _sync_idle(unit):
+    return UnitActivities.SyncDancing not in unit.flags
+
+
+def test_sync_start_raises_the_flag_at_once_then_homes_and_clears_it():
+    unit = _sync_unit(mount=FakeMount(home_polls=0))
+    assert _start_sync(unit) is CanonicalResponse_Ok
+    assert UnitActivities.SyncDancing in unit.flags  # raised before the endpoint returned
+    assert unit._sync_dancing
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert [e[0] for e in unit.mount.events if e[0] in ("home", "homed")] == ["home", "homed"]
+    assert unit.errors == []
+
+
+def test_a_step_before_a_start_is_refused():
+    unit = _sync_unit()
+    response = _step_sync(unit, 60.0, 120.0)
+    assert response.failed and "not in a synchronized dance" in response.errors[0]
+
+
+def test_an_end_before_a_start_is_refused():
+    unit = _sync_unit()
+    response = _end_sync(unit)
+    assert response.failed and "not in a synchronized dance" in response.errors[0]
+
+
+def test_a_second_start_while_dancing_is_refused():
+    unit = _sync_unit(mount=FakeMount(home_polls=0))
+    _start_sync(unit)
+    assert _wait_until(lambda: _sync_idle(unit))
+    response = _start_sync(unit)
+    assert response.failed and "already in a synchronized dance" in response.errors[0]
+
+
+def test_sync_dancing_is_refused_while_the_unit_is_busy():
+    unit = _sync_unit(busy=(UnitActivities.Guiding,))
+    response = _start_sync(unit)
+    assert response.failed and "Guiding" in response.errors[0]
+    assert not unit._sync_dancing
+
+
+def test_a_stage_still_in_flight_blocks_the_next():
+    unit = _sync_unit()
+    unit._sync_dancing = True
+    unit.flags.add(UnitActivities.SyncDancing)  # a stage is running
+    response = _step_sync(unit, 60.0, 120.0)
+    assert response.failed and "still in progress" in response.errors[0]
+
+
+def test_a_step_slews_to_the_point():
+    unit = _sync_unit(mount=FakeMount(home_polls=0, slew_polls=1))
+    _start_sync(unit)
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert _step_sync(unit, 62.0, 123.0) is CanonicalResponse_Ok
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert unit.mount.gotos == [(62.0, 123.0)]
+    assert unit.errors == []
+
+
+def test_the_full_sequence_homes_steps_homes_and_ends_the_session():
+    mount = FakeMount(home_polls=0, slew_polls=1)
+    unit = _sync_unit(mount=mount)
+    _start_sync(unit)
+    assert _wait_until(lambda: _sync_idle(unit))
+    for alt, az in [(60.0, 100.0), (60.0, 140.0)]:
+        assert _step_sync(unit, alt, az) is CanonicalResponse_Ok
+        assert _wait_until(lambda: _sync_idle(unit))
+    assert _end_sync(unit) is CanonicalResponse_Ok
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert not unit._sync_dancing
+    assert mount.gotos == [(60.0, 100.0), (60.0, 140.0)]
+    assert [e[0] for e in mount.events].count("home") == 2  # start and end
+    assert unit.errors == []
+
+
+def test_start_with_covers_opens_them_and_remembers_them():
+    unit = _sync_unit(mount=FakeMount(home_polls=0), covers=FakeCovers(travel_reads=1))
+    assert _start_sync(unit, covers=True) is CanonicalResponse_Ok
+    assert _wait_until(lambda: unit.covers._state == CoversState.Open)
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert unit.covers.events == ["open"]
+    assert unit._sync_dance_covers is unit.covers
+
+
+def test_end_with_covers_closes_them():
+    unit = _sync_unit(mount=FakeMount(home_polls=0), covers=FakeCovers(travel_reads=1))
+    _start_sync(unit, covers=True)
+    assert _wait_until(lambda: unit.covers._state == CoversState.Open)
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert _end_sync(unit, covers=True) is CanonicalResponse_Ok
+    assert _wait_until(lambda: unit.covers._state == CoversState.Closed)
+    assert _wait_until(lambda: _sync_idle(unit))
+    assert unit.covers.events == ["open", "close"]
+    assert not unit._sync_dancing
+
+
+def test_disconnected_covers_are_refused_and_nothing_starts():
+    unit = _sync_unit(covers=FakeCovers(connected=False))
+    response = _start_sync(unit, covers=True)
+    assert response.failed and "covers not connected" in response.errors[0]
+    assert not unit._sync_dancing and UnitActivities.SyncDancing not in unit.flags
+
+
+def test_stop_sync_dancing_clears_stops_the_mount_and_closes_the_covers():
+    unit = _sync_unit(mount=FakeMount(home_polls=0), covers=FakeCovers(travel_reads=1))
+    _start_sync(unit, covers=True)
+    assert _wait_until(lambda: unit.covers._state == CoversState.Open)
+    assert asyncio.run(Unit.endpoint_stop_sync_dancing(unit)) is CanonicalResponse_Ok
+    assert UnitActivities.SyncDancing not in unit.flags
+    assert not unit._sync_dancing
+    assert unit.mount.aborted
+    assert "close" in unit.covers.events
+
+
+def test_stopping_sync_when_not_dancing_does_not_touch_the_mount():
+    unit = _sync_unit(mount=FakeMount())
+    asyncio.run(Unit.endpoint_stop_sync_dancing(unit))
+    assert not unit.mount.aborted
+
+
+def test_the_sync_routes_do_not_autostart_and_complete_on_the_flag():
+    for ep in (
+        Unit.endpoint_sync_dancing_start,
+        Unit.endpoint_sync_dancing_step,
+        Unit.endpoint_sync_dancing_end,
+    ):
+        declaration = declaration_of(ep)
+        assert declaration is not None
+        assert declaration.autostartup is False
+        assert declaration.completion is UnitActivities.SyncDancing
+        assert declaration.tier is Tier.OPERATION
+    assert unit_module._ABORTABLE_WORK.count(UnitActivities.SyncDancing) == 1

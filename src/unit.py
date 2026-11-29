@@ -130,6 +130,7 @@ _ABORTABLE_WORK = (
     UnitActivities.Exposing,
     UnitActivities.FluxMetering,
     UnitActivities.FocusingOnStar,
+    UnitActivities.SyncDancing,
 )
 
 
@@ -267,6 +268,24 @@ def _covers_progress(covers: Covers, target: CoversState, motion: CoverActivitie
     return False, None
 
 
+def _opening_covers(covers: Covers) -> AlongsideHoming:
+    """Open the covers alongside a homing (`AlongsideHoming`): used by the dance's first homing."""
+    return AlongsideHoming(
+        "opening the covers",
+        start=lambda: _move_covers(covers, "open"),
+        progress=lambda: _covers_progress(covers, CoversState.Open, CoverActivities.Opening),
+    )
+
+
+def _closing_covers(covers: Covers) -> AlongsideHoming:
+    """Close the covers alongside a homing (`AlongsideHoming`): used by the dance's last homing."""
+    return AlongsideHoming(
+        "closing the covers",
+        start=lambda: _move_covers(covers, "close"),
+        progress=lambda: _covers_progress(covers, CoversState.Closed, CoverActivities.Closing),
+    )
+
+
 class Unit(Component, OpmodeBase):
     MAX_UNITS = 20
     MAX_AUTOFOCUS_TRIES = 3
@@ -307,6 +326,16 @@ class Unit(Component, OpmodeBase):
         self._expose_cancelled: threading.Event = threading.Event()
 
         self.was_tracking_before_guiding: bool = False
+
+        # A control-coordinated synchronized dance is stateful across its staged calls (start ->
+        # steps -> end): `_sync_dancing` is True between start and end, `_sync_dance_covers` is the
+        # covers to close at the end if start opened them, and `_sync_dance_step` counts steps for
+        # the log. Each stage raises `UnitActivities.SyncDancing` (what control barriers on) and
+        # clears it when done; the flag is DOWN between stages, so this session -- not the flag --
+        # is what says a dance is in progress (sync_dancing_design.md 7).
+        self._sync_dancing: bool = False
+        self._sync_dance_covers: Covers | None = None
+        self._sync_dance_step: int = 0
 
         # Handlers live on the root logger now, not on this one -- look there.
         file_handlers = [h for h in logging.getLogger().handlers if isinstance(h, DailyFileHandler)]
@@ -1007,8 +1036,12 @@ class Unit(Component, OpmodeBase):
         if self.is_active(UnitActivities.Exposing):
             self._expose_cancelled.set()
         # The dance polls its flag, so clearing it stops the dance; and `Aborting` cannot end
-        # while it is raised (it is in `_ABORTABLE_WORK`).
+        # while it is raised (it is in `_ABORTABLE_WORK`). Same for a synchronized dance: clear the
+        # stage flag and end the session; the component aborts below stop the covers mid-motion.
         self.end_activity(UnitActivities.Dancing)
+        self.end_activity(UnitActivities.SyncDancing)
+        self._sync_dancing = False
+        self._sync_dance_covers = None
 
         def attempt(what: str, action):
             try:
@@ -2091,6 +2124,151 @@ class Unit(Component, OpmodeBase):
             self.mount.abort()
         return CanonicalResponse_Ok
 
+    # --- synchronized dancing: the staged API control sequences (sync_dancing_design.md 3) -------
+    # Each stage raises `SyncDancing` before the endpoint answers and clears it when the stage is
+    # done on its thread -- so control, which drives one stage across every unit, barriers on the
+    # flag. The `_sync_dancing` session (not the flag, which is down between stages) is what says a
+    # dance is in progress. The stages are built on the Phase 0 primitives `Mount._home_for_dance`
+    # (start/end homings, covers alongside) and `Mount._dance_step` (one goto).
+
+    def _sync_stage_running(self) -> bool:
+        """`keep_going` for a sync-dance stage: the stage runs while `SyncDancing` is raised, so a
+        stop or abort (which clears it) is heard within a poll by the mount primitive."""
+        return self.is_active(UnitActivities.SyncDancing)
+
+    def _require_in_sync_dance(self, op: str) -> CanonicalResponse | None:
+        """None if a step/end may run now, else why not: no `sync_dancing_start`, or a stage still
+        in flight. Control sequences the stages, so this is insurance against a stray or early call."""
+        if not self._sync_dancing:
+            return CanonicalResponse(errors=[f"{op}: not in a synchronized dance; call sync_dancing_start first"])
+        if self.is_active(UnitActivities.SyncDancing):
+            return CanonicalResponse(errors=[f"{op}: the previous sync-dance stage is still in progress"])
+        return None
+
+    def _run_sync_stage(self, stage: str, work: Callable[[], str | None]) -> None:
+        """Raise `SyncDancing` and run one stage's `work` on a thread (`do_sync_dance_stage`),
+        lowering the flag when it finishes. The flag is up by the time the endpoint returns (control's
+        barrier); the thread does the work and clears it."""
+        self.start_activity(UnitActivities.SyncDancing, details=[stage])
+        Thread(name=f"sync_dancing_{stage}", target=self.do_sync_dance_stage, args=(stage, work)).start()
+
+    def do_sync_dance_stage(self, stage: str, work: Callable[[], str | None]) -> None:
+        """One synchronized-dance stage, on its thread: run `work`, record any error, and always lower
+        `SyncDancing` so control's barrier clears. The `do_`-named thread entry point for the staged
+        dance; an error is recorded, never raised onto the thread."""
+        op = f"sync_dancing_{stage}"
+        try:
+            error = work()
+            if error:
+                logger.error(error)
+                self.errors.append(error)
+        except Exception as e:  # noqa: BLE001 -- a thread: nobody else would see it
+            logger.exception(f"{op} failed")
+            self.errors.append(f"{op} failed: {e!r}")
+        finally:
+            self.end_activity(UnitActivities.SyncDancing)
+
+    @endpoint(tier=Tier.OPERATION, completion=UnitActivities.SyncDancing, autostartup=False)
+    def endpoint_sync_dancing_start(self, covers: bool = True):
+        """Begin a control-coordinated synchronized dance: home the mount -- opening the covers
+        alongside the homing with `covers` -- and return at once with `SyncDancing` raised; it clears
+        when the homing is done, which is control's barrier. `sync_dancing_step` (one per alt/az) then
+        `sync_dancing_end` follow. Refused while the unit is otherwise busy, or already dancing. Does
+        not start the unit up."""
+        op = function_name()
+        if self._sync_dancing:
+            return CanonicalResponse(errors=[f"{op}: already in a synchronized dance"])
+        in_the_way = (*_ABORTABLE_WORK, UnitActivities.Aborting)
+        busy = [flag.name for flag in in_the_way if flag is not UnitActivities.SyncDancing and self.is_active(flag)]
+        if busy:
+            return CanonicalResponse(errors=[f"{op}: not while the unit is busy: {', '.join(busy)}"])
+        try:
+            mount = self.required_mount
+            the_covers = self.required_covers if covers else None
+        except Exception as e:  # noqa: BLE001 -- _required says which component is missing
+            return CanonicalResponse(errors=[f"{op}: {e}"])
+        if the_covers is not None and not the_covers.connected:
+            return CanonicalResponse(errors=[f"{op}: covers not connected"])
+        logger.info(f"{op}: starting a synchronized dance" + (", with the covers" if the_covers is not None else ""))
+        self._sync_dancing = True
+        self._sync_dance_covers = the_covers
+        self._sync_dance_step = 0
+        opening = _opening_covers(the_covers) if the_covers is not None else None
+        self._run_sync_stage(
+            "start",
+            lambda: mount._home_for_dance("before", self._sync_stage_running, alongside=opening),
+        )
+        return CanonicalResponse_Ok
+
+    @endpoint(tier=Tier.OPERATION, completion=UnitActivities.SyncDancing, autostartup=False)
+    def endpoint_sync_dancing_step(self, alt: float, az: float):
+        """One step of a synchronized dance: slew to `(alt, az)` and return at once with `SyncDancing`
+        raised; it clears when the slew is done (control's barrier). Must follow `sync_dancing_start`.
+        Does not start the unit up."""
+        op = function_name()
+        refusal = self._require_in_sync_dance(op)
+        if refusal is not None:
+            return refusal
+        try:
+            mount = self.required_mount
+        except Exception as e:  # noqa: BLE001
+            return CanonicalResponse(errors=[f"{op}: {e}"])
+        self._sync_dance_step += 1
+        number = self._sync_dance_step
+        self._run_sync_stage(
+            "step",
+            lambda: mount._dance_step(op, number, number, float(alt), float(az), self._sync_stage_running),
+        )
+        return CanonicalResponse_Ok
+
+    @endpoint(tier=Tier.OPERATION, completion=UnitActivities.SyncDancing, autostartup=False)
+    def endpoint_sync_dancing_end(self, covers: bool = True):
+        """End a synchronized dance: home the mount -- closing the covers alongside the homing with
+        `covers`, if `sync_dancing_start` opened them -- and return at once with `SyncDancing` raised;
+        it clears when the homing is done, and the session closes. Must follow `sync_dancing_start`."""
+        op = function_name()
+        refusal = self._require_in_sync_dance(op)
+        if refusal is not None:
+            return refusal
+        try:
+            mount = self.required_mount
+        except Exception as e:  # noqa: BLE001
+            return CanonicalResponse(errors=[f"{op}: {e}"])
+        the_covers = self._sync_dance_covers if covers else None
+        closing = _closing_covers(the_covers) if the_covers is not None else None
+        logger.info(f"{op}: ending the synchronized dance" + (", closing the covers" if the_covers is not None else ""))
+
+        def work() -> str | None:
+            try:
+                return mount._home_for_dance("after", self._sync_stage_running, alongside=closing)
+            finally:  # the session is over whether the homing finished or was stopped/failed
+                self._sync_dancing = False
+                self._sync_dance_covers = None
+
+        self._run_sync_stage("end", work)
+        return CanonicalResponse_Ok
+
+    @endpoint(tier=Tier.OPERATION, completion=Completion.IMMEDIATE)
+    async def endpoint_stop_sync_dancing(self):
+        """Stop a synchronized dance where it is: clear `SyncDancing` (the running stage hears it),
+        stop the mount, close the covers if the dance opened them, and end the session. Control's
+        `abort_sync_dancing` lands here; a dance taken to its end uses `sync_dancing_end` instead."""
+        op = function_name()
+        logger.info(f"{op}: stopping the synchronized dance ...")
+        was_dancing = self._sync_dancing
+        covers = self._sync_dance_covers
+        self.end_activity(UnitActivities.SyncDancing)
+        self._sync_dancing = False
+        self._sync_dance_covers = None
+        if was_dancing and self.mount is not None:
+            self.mount.abort()
+        if was_dancing and covers is not None:
+            error = _move_covers(covers, "close")
+            if error:
+                logger.error(f"{op}: closing the covers: {error}")
+                self.errors.append(f"{op}: closing the covers: {error}")
+        return CanonicalResponse_Ok
+
     # async def set_sky_and_spec_pixel_values(self,
     #     sky_x: int, sky_y: int, spec_x: int, spec_y: int
     # ):
@@ -2737,6 +2915,30 @@ class Unit(Component, OpmodeBase):
             router,
             base_path + "/stop_dancing",
             endpoint=self.endpoint_stop_dancing,
+            methods=["PUT"],
+        )
+        add_api_route(
+            router,
+            base_path + "/sync_dancing_start",
+            endpoint=self.endpoint_sync_dancing_start,
+            methods=["PUT"],
+        )
+        add_api_route(
+            router,
+            base_path + "/sync_dancing_step",
+            endpoint=self.endpoint_sync_dancing_step,
+            methods=["PUT"],
+        )
+        add_api_route(
+            router,
+            base_path + "/sync_dancing_end",
+            endpoint=self.endpoint_sync_dancing_end,
+            methods=["PUT"],
+        )
+        add_api_route(
+            router,
+            base_path + "/stop_sync_dancing",
+            endpoint=self.endpoint_stop_sync_dancing,
             methods=["PUT"],
         )
         # add_api_route(router,
