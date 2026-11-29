@@ -83,7 +83,7 @@ class TestEveryEndingMovesTheFolderOnce:
     @pytest.mark.parametrize(
         "outcome",
         [
-            pytest.param(_rejected(79.29), id="tolerance-above-max"),
+            pytest.param(_rejected(79.29), id="unbracketed"),
             pytest.param(_rejected(math.nan), id="tolerance-nan"),
             pytest.param(_rejected(None), id="tolerance-none"),
             pytest.param(_unsolved(), id="no-solution"),
