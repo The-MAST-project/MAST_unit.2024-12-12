@@ -18,7 +18,7 @@ from common.activities import CoverActivities, MountActivities, UnitActivities
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.endpoints import Tier, declaration_of
 from common.models.statuses import CoversState
-from dance import CENTRE_ALT, CENTRE_AZ, CIRCLE_RADIUS, DEFAULT_STYLE, STYLES, dance_path
+from common.dance import STYLES, dance_path
 from mount import Mount
 from unit import Unit
 
@@ -34,52 +34,9 @@ def test_every_step_is_inside_the_mounts_limits(style):
         assert 0.0 <= az < 360.0
 
 
-def _separation(a, b):
-    """Angular distance in degrees between two (alt, az) points."""
-    import math
-
-    alt1, az1, alt2, az2 = (math.radians(v) for v in (*a, *b))
-    c = math.sin(alt1) * math.sin(alt2) + math.cos(alt1) * math.cos(alt2) * math.cos(az1 - az2)
-    return math.degrees(math.acos(max(-1.0, min(1.0, c))))
-
-
-def test_the_foxtrot_is_a_circle_on_the_sky():
-    path = dance_path("foxtrot")
-    centre = (CENTRE_ALT, CENTRE_AZ)
-    assert len(path) == 13
-    assert path[0] == path[-1]  # it ends where it began
-    for step in path:
-        assert _separation(step, centre) == pytest.approx(CIRCLE_RADIUS, abs=0.01)
-    # all the way round: it goes above and below the centre, east and west of it
-    alts = [a for a, _ in path]
-    azs = [z for _, z in path]
-    assert max(alts) > CENTRE_ALT + 15 and min(alts) < CENTRE_ALT - 15
-    assert min(azs) < CENTRE_AZ - 20 and max(azs) > CENTRE_AZ + 20
-    # but never round the full azimuth circle: no cable wrap
-    assert max(azs) - min(azs) < 120.0
-
-
-def test_the_waltz_is_a_triangle_inscribed_in_the_same_circle():
-    path = dance_path("waltz")
-    assert len(path) == 6 and path[:3] == path[3:]
-    for step in path:
-        assert _separation(step, (CENTRE_ALT, CENTRE_AZ)) == pytest.approx(CIRCLE_RADIUS, abs=0.01)
-
-
-def test_alto_is_a_circle_round_the_zenith_taken_once_round():
-    path = dance_path("alto")
-    assert len(path) == 13 and path[0] == path[-1]
-    for alt, _ in path:
-        assert _separation((alt, 0.0), (90.0, 0.0)) == pytest.approx(CIRCLE_RADIUS, abs=0.01)
-    azimuths = [az for _, az in path]
-    steps = [(b - a) % 360.0 for a, b in zip(azimuths, azimuths[1:], strict=False)]
-    assert steps == [30.0] * 12
-
-
-def test_a_style_is_not_case_sensitive_and_unknown_ones_are_listed():
-    assert dance_path(" Foxtrot ") == dance_path(DEFAULT_STYLE)
-    with pytest.raises(ValueError, match="alto, foxtrot, waltz"):
-        dance_path("macarena")
+# The figure geometry (the circle, the waltz triangle, the alto turn, the style names) is tested with
+# the figures themselves in MAST_common (`tests/test_dance.py`); here only that each step fits this
+# mount, plus the mount's walk and the unit endpoint.
 
 
 # ------------------------------------------------------------------------------------------------ the mount's walk

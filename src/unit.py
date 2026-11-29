@@ -40,6 +40,7 @@ from common.config.calibration import FocusOnStarSettings
 from common.config.rois import FcuVersion
 from common.config.unit import UnitConfig
 from common.const import Const
+from common.dance import DEFAULT_STYLE, Step, dance_path
 from common.dlipowerswitch import PowerSwitchFactory, SwitchedOutlet
 from common.endpoints import Completion, Tier, add_api_route, endpoint
 from common.filer import Filer, MoveGuardian
@@ -71,7 +72,6 @@ from common.paths import PathMaker
 from common.rois import UnitRoi
 from common.utils import RepeatTimer, function_name, time_stamp
 from covers import Covers
-from dance import DEFAULT_STYLE, Step, dance_path
 from expose_params import MAX_OFFSET_ARCSEC, MAX_OFFSET_DEGREES, resolve_exposure_roi, resolve_offsets
 from flux_metering import correlate
 from flux_metering.session import FluxMeteringParams, FluxMeteringSession
