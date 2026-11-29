@@ -19,16 +19,10 @@ import types
 
 import pytest
 import test_autofocus_retries
-from test_autofocus_retries import IMAGES, TICKS_PER_STEP, Unit
+from test_autofocus_retries import ENTRY_POSITION, IMAGES, TICKS_PER_STEP, Unit
 
-from autofocusing import Autofocuser
-from focus_analysis import (
-    PS3AutofocusStatus,
-    PS3FocusAnalysisResult,
-    PS3FocusSample,
-    focus_solution_problem,
-    sweep_shift,
-)
+from autofocusing import Autofocuser, focus_solution_problem
+from focus_analysis import PS3AutofocusStatus, PS3FocusAnalysisResult, PS3FocusSample
 
 harness = test_autofocus_retries.harness
 
@@ -136,7 +130,7 @@ SOLVED = [
     ),
     # mast01 2026-09-14/15; focus was later found at 25017-25025 (0006, 0009).
     # 0001's vertex is 45 ticks short of it, extrapolated past its smallest sample at
-    # the sweep's top edge: not trusted, and the next try moves up to bracket it.
+    # the sweep's top edge: not trusted.
     (
         "mast01 2026-09-14 0001",
         False,
@@ -184,34 +178,6 @@ SOLVED = [
     ),
 ]
 
-# The recorded fits whose smallest stars sat at a sweep edge, and which way the next sweep
-# moves; every other fit in SOLVED brackets focus and stays put.
-SHIFT_AFTER_SOLVED = {
-    "mast01 2026-11-26 0001": +1,
-    "mast01 2026-09-14 0001": +1,
-    "mast01 2026-09-14 0004": -1,
-}
-
-# (run, expected shift of the next sweep, [(position, rms diameter px or None), ...])
-UNSOLVED = [
-    (
-        "mast01 2026-11-26 0002",
-        +1,
-        [(23309, 31.77), (23384, 32.09), (23459, 26.66), (23534, 23.18), (23609, 19.29)],
-    ),
-    (
-        "mast01 2026-09-14 0005",
-        -1,
-        [(25475, 28.68), (25525, 29.93), (25575, 32.64), (25625, 34.65), (25675, 35.17)],
-    ),
-    (
-        "mast01 2026-09-14 0011",
-        0,
-        [(None, None), (None, None), (24950, 1.77), (None, None), (None, None), (None, None), (None, None)],
-    ),
-    ("mast01 2026-09-14 0012", 0, [(None, None)] * 7),
-]
-
 
 def _samples(rows) -> list[PS3FocusSample]:
     return [PS3FocusSample(is_valid=d is not None, focus_position=p, star_rms_diameter_pixels=d) for p, d in rows]
@@ -223,19 +189,6 @@ def _result(vertex, tolerance, rows) -> PS3FocusAnalysisResult:
         best_focus_position=vertex,
         best_focus_star_diameter=None,
         tolerance=tolerance,
-        vcurve_a=None,
-        vcurve_b=None,
-        vcurve_c=None,
-        focus_samples=_samples(rows),
-    )
-
-
-def _unsolved(rows) -> PS3FocusAnalysisResult:
-    return PS3FocusAnalysisResult(
-        has_solution=False,
-        best_focus_position=None,
-        best_focus_star_diameter=None,
-        tolerance=None,
         vcurve_a=None,
         vcurve_b=None,
         vcurve_c=None,
@@ -272,41 +225,17 @@ class TestTheGateOnRecordedFits:
 
         assert focus_solution_problem(_result(25300, 50.0, rows)) is not None
 
+    def test_no_valid_samples(self):
+        assert focus_solution_problem(_result(25000, 50.0, [(None, None)] * 5)) is not None
+
     def test_too_few_valid_samples(self):
         assert focus_solution_problem(_result(25000, 50.0, [(24900, 16.0), (25000, 15.0)])) is not None
-
-
-class TestTheNextSweepMovesTowardFocus:
-    @pytest.mark.parametrize(
-        ("rows", "shift"),
-        [pytest.param(rows, shift, id=run) for run, shift, rows in UNSOLVED],
-    )
-    def test_after_no_solution(self, rows, shift):
-        assert sweep_shift(_unsolved(rows)) == shift
-
-    @pytest.mark.parametrize(
-        ("vertex", "tolerance", "rows", "shift"),
-        [pytest.param(v, t, rows, SHIFT_AFTER_SOLVED.get(run, 0), id=run) for run, _, v, t, rows in SOLVED],
-    )
-    def test_after_a_recorded_fit(self, vertex, tolerance, rows, shift):
-        assert sweep_shift(_result(vertex, tolerance, rows)) == shift
 
     def test_a_nan_diameter_is_not_a_sample(self):
         """A NaN would make the smallest-sample index depend on where it sits in the sweep."""
         rows = [(25000, math.nan), (25050, 16.0), (25100, 15.0), (25150, 15.5), (25200, math.nan)]
 
-        assert sweep_shift(_unsolved(rows)) == 0
         assert focus_solution_problem(_result(25100, 50.0, rows)) is None
-
-    def test_no_result(self):
-        assert sweep_shift(None) == 0
-
-
-def _falling(center: int) -> PS3AutofocusStatus:
-    """No solution: the stars shrink all the way to the sweep's top edge, as on mast01 26 Nov 19:41."""
-    first = int(center - (IMAGES / 2) * TICKS_PER_STEP)
-    rows = [(first + i * TICKS_PER_STEP, 30.0 - i) for i in range(IMAGES)]
-    return PS3AutofocusStatus(is_running=False, analysis_result=_unsolved(rows))
 
 
 def _run(module, unit, results):
@@ -315,36 +244,8 @@ def _run(module, unit, results):
     Autofocuser(unit).do_start_autofocus(exposure=5, ticks_per_step=TICKS_PER_STEP, number_of_images=IMAGES)  # type: ignore[arg-type]
 
 
-class TestRetries:
-    def test_a_sweep_that_missed_focus_moves_by_half_its_span(self, harness):
-        unit = Unit(max_tries=3)
-        center = unit.unit_conf.focuser.known_as_good_position
-        half_span = (IMAGES - 1) * TICKS_PER_STEP // 2
-
-        _run(harness, unit, [_falling(center), _falling(center + half_span), _falling(center + 2 * half_span)])
-
-        exposed = unit.imager.positions_exposed
-        first_of_each_try = [exposed[i * IMAGES] for i in range(3)]
-        assert [b - a for a, b in zip(first_of_each_try, first_of_each_try[1:], strict=False)] == [
-            half_span,
-            half_span,
-        ]
-
-    def test_a_rejected_fit_with_its_smallest_stars_at_the_edge_moves_the_sweep(self, harness):
-        """mast01 26 Nov 0001: the fit was rejected now, and the next sweep moves up toward focus."""
-        unit = Unit(max_tries=2)
-        center = unit.unit_conf.focuser.known_as_good_position
-        half_span = (IMAGES - 1) * TICKS_PER_STEP // 2
-        first = int(center - (IMAGES / 2) * TICKS_PER_STEP)
-        rows = [(first + i * TICKS_PER_STEP, 30.0 - i) for i in range(IMAGES)]
-        rejected = PS3AutofocusStatus(is_running=False, analysis_result=_result(rows[-1][0] + 60, 28.1, rows))
-
-        _run(harness, unit, [rejected, _falling(center + half_span)])
-
-        exposed = unit.imager.positions_exposed
-        assert exposed[IMAGES] - exposed[0] == half_span
-
-    def test_a_wide_tolerance_is_accepted_and_reported(self, harness):
+class TestTheRun:
+    def test_a_wide_tolerance_is_accepted(self, harness):
         unit = Unit(max_tries=3)
         run = next(r for r in SOLVED if r[0] == "mast03 2026-11-27 0003")
         status = PS3AutofocusStatus(is_running=False, analysis_result=_result(run[2], run[3], run[4]))
@@ -353,7 +254,16 @@ class TestRetries:
 
         assert len(unit.imager.positions_exposed) == IMAGES
         assert unit.focuser.position == int(run[2])
-        assert status.warnings and "max_tolerance" in status.warnings[0]
+
+    def test_an_unbracketed_fit_is_not_taken(self, harness):
+        """mast01 26 Nov 0001: tolerance 28, under max_tolerance, yet its vertex is outside its sweep."""
+        unit = Unit(max_tries=1)
+        run = next(r for r in SOLVED if r[0] == "mast01 2026-11-26 0001")
+        status = PS3AutofocusStatus(is_running=False, analysis_result=_result(run[2], run[3], run[4]))
+
+        _run(harness, unit, [status])
+
+        assert unit.focuser.position == ENTRY_POSITION
 
 
 class TestTheEndpointSweepsAsConfigured:

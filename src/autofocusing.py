@@ -1,4 +1,5 @@
 import logging
+import math
 import os
 import time
 from threading import Thread
@@ -28,8 +29,6 @@ from focus_analysis import (
     PS3AutofocusStatus,
     PS3FocusAnalysisResult,
     analyze_focus_files,
-    focus_solution_problem,
-    sweep_shift,
 )
 from plotting import plot_autofocus_analysis
 from stage import StagePresetPosition
@@ -44,6 +43,45 @@ logger = get_logger(__name__)
 #: fires when something is genuinely stuck, rather than hanging the run.
 COMPONENTS_SETTLE_TIMEOUT_SECONDS = 180.0
 filer = Filer(logger)
+
+
+def _valid_samples(result: PS3FocusAnalysisResult) -> list[tuple[float, float]]:
+    """``(position, diameter)`` of the samples ps3cli measured, by position."""
+    return sorted(
+        (s.focus_position, s.star_rms_diameter_pixels)
+        for s in result.focus_samples or []
+        if s.is_valid
+        and s.focus_position is not None
+        and s.star_rms_diameter_pixels is not None
+        and math.isfinite(s.star_rms_diameter_pixels)
+    )
+
+
+def focus_solution_problem(result: PS3FocusAnalysisResult) -> str | None:
+    """Why a ps3cli solution is not to be trusted, or ``None`` when it is.
+
+    Trusted when the sweep brackets focus: the vertex lies inside the sampled range and
+    the smallest star is not at either end of it (so it takes three valid samples). ``tolerance`` is not a test of the fit:
+    it is the depth of focus, ``sqrt(0.05) * d0 / sqrt(a)``, which widens with the seeing
+    (#237). A missing or NaN ``tolerance`` still marks a degenerate fit.
+    """
+    if result.tolerance is None:
+        return "tolerance is None"
+    if math.isnan(result.tolerance):
+        return "tolerance is NaN"
+    if result.best_focus_position is None:
+        return "no best focus position"
+    samples = _valid_samples(result)
+    if not samples:
+        return "no valid samples"
+    lowest, highest = samples[0][0], samples[-1][0]
+    if not lowest <= result.best_focus_position <= highest:
+        return f"best focus {result.best_focus_position:.0f} is outside the sweep {lowest:.0f}..{highest:.0f}"
+    smallest = min(range(len(samples)), key=lambda i: samples[i][1])
+    if smallest in (0, len(samples) - 1):
+        position, diameter = samples[smallest]
+        return f"the smallest stars ({diameter:.2f} px at {position:.0f}) are at the sweep's edge"
+    return None
 
 
 class AutofocusResult:
@@ -303,17 +341,14 @@ class Autofocuser:
         max_tries: int = self.unit.unit_conf.autofocus.max_tries
         max_tolerance: float = self.unit.unit_conf.autofocus.max_tolerance
         solved: bool = False
-        half_span = (number_of_images - 1) * ticks_per_step // 2
-        center: int = start_position
 
         for try_number in range(max_tries):
-            # Every try re-derives its sweep from `center`. Computed once before the loop,
-            # this made try N a continuation of try N-1 -- `focuser_position` was only ever
-            # incremented -- so a try that began away from focus left the next one further
-            # away still, sampling nothing but defocus by the third. `center` moves only
-            # when a try's smallest stars sat at the edge of its sweep.
-            focuser_position: int = int(center - ((number_of_images / 2) * ticks_per_step))
-            logger.info(f"{op}: try #{try_number} centers on {center}, sweeping from {focuser_position}")
+            # Every try re-derives its sweep from `start_position`. Computed once before the
+            # loop, this made try N a continuation of try N-1 -- `focuser_position` was only
+            # ever incremented -- so a try that began away from focus left the next one
+            # further away still, sampling nothing but defocus by the third.
+            focuser_position: int = int(start_position - ((number_of_images / 2) * ticks_per_step))
+            logger.info(f"{op}: try #{try_number} centers on {start_position}, sweeping from {focuser_position}")
             self.unit.required_focuser.position = focuser_position
             while self.unit.required_focuser.is_active(FocuserActivities.Moving):
                 time.sleep(0.5)
@@ -413,7 +448,6 @@ class Autofocuser:
                         self.save_analysis(
                             autofocus_folder, status=status, errors=["focus analyser did not find a solution"]
                         )
-                    center = self._next_center(center, status.analysis_result, half_span)
                     continue  # next try_number
 
                 #
@@ -432,7 +466,6 @@ class Autofocuser:
                     self.log_and_store_error(f"{op}: {error=}, ignoring analysis result")
 
                     self.save_analysis(autofocus_folder, status=status, errors=[error])
-                    center = self._next_center(center, self.latest_result, half_span)
                     continue  # next try_number
 
                 assert self.latest_result.tolerance is not None
@@ -442,7 +475,6 @@ class Autofocuser:
                         "a wide depth of focus, not a poor fit; accepted"
                     )
                     logger.warning(f"{op}: {warning}")
-                    status.warnings = [*(status.warnings or []), warning]
 
                 if self.latest_result.best_focus_position is not None:
                     self.save_analysis(autofocus_folder, status=status)
@@ -503,16 +535,6 @@ class Autofocuser:
 
         self.unit.required_mount.stop_tracking()
 
-    @staticmethod
-    def _next_center(center: int, result: PS3FocusAnalysisResult | None, half_span: int) -> int:
-        """Where the next try centers: half a sweep toward the edge that held the smallest stars."""
-        shift = sweep_shift(result)
-        if shift:
-            logger.info(
-                f"do_start_autofocus: the smallest stars were at the sweep's edge, moving {shift * half_span:+d} ticks"
-            )
-        return center + shift * half_span
-
     def _abandon_run(self) -> None:
         """Leave the unit as a run that did not solve does: the focuser back where the run
         found it, if that is known yet, and tracking off. Not for an operator stop, which
@@ -560,7 +582,8 @@ class Autofocuser:
         while not self.unit.required_pw.status().autofocus.is_running:  # wait for it to actually start
             logger.debug("waiting for PlaneWave autofocus to start")
             time.sleep(1)
-        self.unit.start_activity(UnitActivities.AutofocusingPWI4)
+        if self.unit.autofocus_try == 0:
+            self.unit.start_activity(UnitActivities.AutofocusingPWI4)
         logger.debug("PlaneWave autofocus has started")
         return CanonicalResponse_Ok
 

@@ -11,7 +11,6 @@ harness over a bundle of previously-captured FITS files (see
 ``tests/autofocus/validate_autofocus_solve.py``).
 """
 
-import math
 import time
 from pathlib import Path
 
@@ -59,70 +58,7 @@ class PS3AutofocusStatus(ExtendedBaseModel):
     is_running: bool
     last_log_message: str | None = None
     errors: list[str] | None = None
-    warnings: list[str] | None = None
     analysis_result: PS3FocusAnalysisResult | None = None
-
-
-#: Fewest valid samples a solution may rest on: ps3cli fits three V-curve coefficients.
-MIN_VALID_FOCUS_SAMPLES = 3
-
-
-def _valid_samples(result: PS3FocusAnalysisResult | None) -> list[tuple[float, float]]:
-    """``(position, diameter)`` of the samples ps3cli measured, by position."""
-    if result is None:
-        return []
-    return sorted(
-        (s.focus_position, s.star_rms_diameter_pixels)
-        for s in result.focus_samples or []
-        if s.is_valid
-        and s.focus_position is not None
-        and s.star_rms_diameter_pixels is not None
-        and math.isfinite(s.star_rms_diameter_pixels)
-        and s.star_rms_diameter_pixels > 0
-    )
-
-
-def focus_solution_problem(result: PS3FocusAnalysisResult) -> str | None:
-    """Why a ps3cli solution is not to be trusted, or ``None`` when it is.
-
-    Trusted when the sweep brackets focus: the vertex lies inside the sampled range and
-    the smallest star is not at either end of it. ``tolerance`` is not a test of the fit:
-    it is the depth of focus, ``sqrt(0.05) * d0 / sqrt(a)``, which widens with the seeing
-    (#237). A missing or NaN ``tolerance`` still marks a degenerate fit.
-    """
-    if result.tolerance is None:
-        return "tolerance is None"
-    if math.isnan(result.tolerance):
-        return "tolerance is NaN"
-    if result.best_focus_position is None:
-        return "no best focus position"
-    samples = _valid_samples(result)
-    if len(samples) < MIN_VALID_FOCUS_SAMPLES:
-        return f"only {len(samples)} valid samples, need {MIN_VALID_FOCUS_SAMPLES}"
-    lowest, highest = samples[0][0], samples[-1][0]
-    if not lowest <= result.best_focus_position <= highest:
-        return f"best focus {result.best_focus_position:.0f} is outside the sweep {lowest:.0f}..{highest:.0f}"
-    if sweep_shift(result):
-        position, diameter = min(samples, key=lambda sample: sample[1])
-        return f"the smallest stars ({diameter:.2f} px at {position:.0f}) are at the sweep's edge"
-    return None
-
-
-def sweep_shift(result: PS3FocusAnalysisResult | None) -> int:
-    """Which way the next sweep should move: toward the edge holding the smallest stars.
-
-    ``+1`` up, ``-1`` down, ``0`` when the smallest stars are inside the sweep (it
-    brackets focus) or there are too few samples to tell.
-    """
-    samples = _valid_samples(result)
-    if len(samples) < 2:
-        return 0
-    smallest = min(range(len(samples)), key=lambda i: samples[i][1])
-    if smallest == len(samples) - 1:
-        return 1
-    if smallest == 0:
-        return -1
-    return 0
 
 
 class FocusAnalysisError(Exception):

@@ -8,28 +8,25 @@
 error on the vertex (#237). Gating on it rejected every broad V-curve however well measured
 (mast03, 2026-11-27: five fits at 22332 +- 24, all rejected) and passed a fit whose vertex lay
 outside its own sweep (mast01, 2026-11-26: 23460 saved as known-good, about 385 ticks from
-focus). Retries re-ran the identical sweep, so a try that missed focus missed it three times.
+focus).
 
-**What:** team decision, 2026-11-29.
-- `focus_analysis.focus_solution_problem` is the gate: reject a missing or NaN `tolerance`,
-  fewer than 3 valid samples, a vertex outside the sampled range, or the smallest stars at
-  either end of the sweep. On the 17 recorded fits of 2026-09-14 and 2026-11-26/27 it trusts
+**What:** team decision, 2026-11-29. Confined to `autofocusing.py`.
+- `focus_solution_problem` is the gate: reject a missing or NaN `tolerance`, a vertex outside
+  the sampled range, or the smallest stars at either end of the sweep (which also rejects fewer
+  than three valid samples). On the 17 recorded fits of 2026-09-14 and 2026-11-26/27 it trusts
   exactly the ones the nights' outcomes endorse.
-- `autofocus.max_tolerance` stays in the schema; exceeding it logs a warning and adds it to
-  `status.json` `warnings`. No MAST_common or database change.
-- After a try whose smallest stars sat at a sweep edge (no solution, or a rejected fit), the
-  next try centers half a sweep span toward that edge (`focus_analysis.sweep_shift`). A try
-  that bracketed focus but was rejected keeps its center.
+- `autofocus.max_tolerance` stays in the schema; exceeding it logs a warning and the solution is
+  accepted. No MAST_common or database change.
 - `start_autofocus` defaults `ticks_per_step` and `number_of_images` to the unit's
   `autofocus.spacing` and `autofocus.images`; the hard-coded 50 and 5 hid them.
-- The PWI4 autofocus completion path is dormant: `start_pwi4_autofocus` has no caller on `main`
-  now that its only one, the tolerance retry, is gone. It is kept, and edited only to stay
-  consistent: it warns on `max_tolerance` instead of restarting PWI4. No unit behavior changes.
+- Retries are unchanged: each re-runs the same sweep around the start position, so a sweep that
+  misses focus still misses it on every try. Moving the sweep between tries is left for later.
+- The dormant PWI4 path in `unit.py` is untouched and still gates on `max_tolerance`.
 
-**Implications:** a unit whose configured sweep is too narrow to bracket focus now walks toward
-it within `max_tries` instead of failing in place; a run that does not bracket still fails and
-restores the focuser. No R-squared or edge-rise threshold: the calibration path's (0.85, 1.25)
-were tuned for HFD over wider sweeps and would reject 8 of 11 good ps3cli fits.
+**Implications:** a run that does not bracket focus fails and restores the focuser, as before;
+the operator widens or moves the sweep. No R-squared or edge-rise threshold: the calibration
+path's (0.85, 1.25) were tuned for HFD over wider sweeps and would reject 8 of 11 good ps3cli
+fits.
 
 ## [2026-11-29] A cooler that cannot reach its set point is a degradation, not a hang
 

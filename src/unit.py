@@ -293,6 +293,7 @@ def _closing_covers(covers: Covers) -> AlongsideHoming:
 
 class Unit(Component, OpmodeBase):
     MAX_UNITS = 20
+    MAX_AUTOFOCUS_TRIES = 3
 
     _instance = None
     _initialized = False
@@ -361,6 +362,7 @@ class Unit(Component, OpmodeBase):
             msg = f"unit configuration failed to load: {ex}"
             logger.exception(msg)
             self._init_errors.append(msg)
+        self.autofocus_try: int = 0
 
         self.hostname = socket.gethostname()
 
@@ -1307,9 +1309,12 @@ class Unit(Component, OpmodeBase):
                     def _save_known_as_good_position(conf: UnitConfig) -> None:
                         conf.focuser.known_as_good_position = best_position
 
-                    # Only the write is guarded: `update_unit` raises (a lost focus position
+                    # Only the write is guarded. This `try` used to wrap the retry
+                    # decision below as well, which was harmless while `set_unit` logged
+                    # and returned on failure -- but it now raises (a lost focus position
                     # is worth reporting), and refuses outright while the configuration is
-                    # degraded, and that must not skip the tolerance warning below.
+                    # degraded. Leaving the retry inside would mean a unit that cannot
+                    # reach its controller also silently stops retrying autofocus.
                     try:
                         # update_unit, not set_unit: it mutates a private copy. Editing
                         # what unit_conf returns would change the model every other
@@ -1324,10 +1329,21 @@ class Unit(Component, OpmodeBase):
                         )
 
                     if autofocus_status.tolerance > self.autofocus_max_tolerance:  # type: ignore
-                        logger.warning(
-                            f"autofocus: {autofocus_status.tolerance=} is higher than "  # type: ignore
-                            + f"{self.autofocus_max_tolerance=}: a wide depth of focus, not a poor fit; accepted"
-                        )
+                        if self.autofocus_try < Unit.MAX_AUTOFOCUS_TRIES:
+                            self.autofocus_try += 1
+                            logger.info(
+                                f"autofocus: latest {autofocus_status.tolerance=} greater than"  # type: ignore
+                                + f"{self.autofocus_max_tolerance=}, starting autofocus "
+                                + f"try #{self.autofocus_try}"
+                            )
+                            self.autofocuser.start_pwi4_autofocus()
+                        else:
+                            logger.info(
+                                f"autofocus: failed to reach {self.autofocus_max_tolerance=} "
+                                + f"in {Unit.MAX_AUTOFOCUS_TRIES=}"
+                            )
+                    else:
+                        self.autofocus_try = 0
                 else:
                     logger.error("PlaneWave autofocus failed")
                     self.autofocus_result.best_position = None
@@ -1336,7 +1352,7 @@ class Unit(Component, OpmodeBase):
 
                 self.end_activity(UnitActivities.AutofocusingPWI4)
             else:
-                logger.info("PlaneWave autofocus in progress")
+                logger.info(f"PlaneWave autofocus in progress {self.autofocus_try=}")
 
     def end_lifespan(self):
         """Shut down, wait for it to finish, then tear the process's timers down.
