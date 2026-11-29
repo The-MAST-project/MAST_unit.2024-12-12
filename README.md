@@ -58,6 +58,19 @@ The watcher keeps reading the camera: a sensor that gets there late is logged
 the sensor reached the set point, `F` it did not); a frame taken before any verdict, or with
 the cooler switched off, has no `COOLOK`.
 
+The mount's 2 s poll guards against a runaway axis (MAST_unit#435; **provisional**, the
+thresholds in `src/mount.py` are still to be measured on a unit). An axis whose setpoint
+velocity has stayed below `RUNAWAY_SETPOINT_AT_REST_DEGS_PER_SECOND` for
+`RUNAWAY_PERSISTENCE_SECONDS` and that still moves faster than `RUNAWAY_SPEED_DEGS_PER_SECOND`
+trips it: the unit logs `DEGRADED mount-runaway=axis<N> speed=… source=… at-rest-for=…s` at
+WARNING, disconnects the mount (logging an ERROR if an axis reads back still enabled), aborts
+the unit and ends every mount activity. A runaway is a
+fault rather than a degradation, and carries the tag so the fleet's degradation scraper
+reports it. The mount then reads not operational, with the trip first in
+`why_not_operational`, until a home ends at rest, which logs `mount-runaway=at-rest` at INFO.
+Nothing is refused meanwhile, and a service restart forgets the trip. The replay recordings
+are in `tests/data/mount_runaway/`.
+
 ## Tests
 
 `tests/` holds a pytest suite that drives the real connector code with mocked

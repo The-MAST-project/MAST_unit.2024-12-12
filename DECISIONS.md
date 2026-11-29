@@ -2,6 +2,54 @@
 
 ---
 
+## [2026-11-29] Proposed: disconnect a mount whose axis keeps moving with its setpoint at rest
+
+**Status: proposed.** Every threshold and policy below is provisional until it is measured on a
+unit, and the PR stays a draft until then.
+
+**Why:** on mast01, 26-28 Nov 2026, a bad axis1 drive tune left axis1 swinging +-10..37 deg at
+up to 28 deg/s after a home. PWI4 reported setpoint velocity 0, `is_slewing` False and RMS
+error 0; only the measured velocity and the position showed it. The unit ended `FindingHome`
+at its 120 s ceiling, reported operational and slewed into the swing. On 26 Nov `mount/abort`
+(which sends PWI4's stop) and `/unit/abort` did not stop it; disconnecting the mount did, every
+time it was tried. The drive
+was fixed, but a tune, a drive fault or a mechanical problem can bring it back on any unit.
+Found, reproduced and recorded by Oren Ironi. MAST_unit#435.
+
+**What (proposed):** `Mount.ontimer` feeds each poll to a `RunawayDetector`. An axis whose
+setpoint has stayed below 0.05 deg/s for 8 s and still moves faster than 1 deg/s trips it
+(measured velocity; the position change since the last poll only when PWI4 reports no measured
+velocity, which the client never does while it reports a setpoint). On a
+trip the mount latches the trip, disconnects, aborts the unit and ends every mount activity,
+in that order, and logs `DEGRADED mount-runaway=…`. Right after the disconnect it reads the
+axes back and logs an ERROR naming any still enabled, since the `connected` setter swallows a
+PWI4 failure. The latch keeps the mount not operational, with the trip first in
+`why_not_operational`, until a home ends at rest (cleared before `FindingHome` ends, and never
+by a home judged on `is_slewing` alone). The detector resets whenever the `connected` setter
+runs and while the mount is disconnected. The timer now runs `ontimer` through
+`_ontimer_guarded`, so an exception (a PWI4 read failing) is logged, once per streak, instead
+of ending the poll, and the guard with it, for good.
+
+**Evidence for the thresholds:** Oren Ironi's 2 Hz PWI4 recordings, polled every 2 s on 20 start
+offsets (`tests/test_mount_runaway.py`). The three recorded runaways (28 Nov runs 1 and
+3, the 26 Nov 21:20 home) trip 8-10 s after the setpoint reached rest; 43 gotos, damped
+end-of-home ringing up to +-3 deg, homes at rest, a 2' acquisition correction, tracking and
+guiding do not. Normal motion was 0.07 deg/s or slower 6 s after the setpoint reached 0;
+runaways were 7-28 deg/s. The closest case is the 26 Nov 21:22 re-home under the bad tune,
+which rang for about 13 s and stopped 11 deg off home: it trips on 15 of 20 offsets.
+
+**Implications:** a home that does not come to rest is caught by the trip, not by failing the
+startup; `Unit.startup` is unchanged. A trip during a startup still reaches every component
+through the unit's abort: the covers stop where they are (partway open, 8-10 s into the home),
+the stage abandons its homing, and the unit then completes its startup with the mount
+disconnected and not operational. The abort runs on the mount's timer thread and can hold it
+for about 1.5 min if PHD2 does not answer (30 s per RPC), which costs nothing once the mount is
+disconnected. Not yet decided, and not in this change: refusing a
+reconnect or a startup of a tripped mount (the latch would sit on MAST_unit#305's homed flag),
+keeping the trip across a service restart, and whether the thresholds become configuration.
+A normal `mount/stop` or `/unit/abort` mid-slew also drops the setpoint to 0 while the axis is
+moving and has not been recorded yet; the thresholds are final only after replaying it.
+
 ## [2026-11-29] A cooler that cannot reach its set point is a degradation, not a hang
 
 **Why:** mast04's guide camera has a broken sensor that sits near 30 C against a 5.0 C set point.
