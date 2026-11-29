@@ -16,9 +16,9 @@ import mount as mount_module
 import unit as unit_module
 from common.activities import CoverActivities, MountActivities, UnitActivities
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
+from common.dance import STYLES, dance_path
 from common.endpoints import Tier, declaration_of
 from common.models.statuses import CoversState
-from common.dance import STYLES, dance_path
 from mount import Mount
 from unit import Unit
 
@@ -82,6 +82,10 @@ class FakeMount:
     def _home_for_dance(self, *args):
         # The real one, so the dance's homing is what these tests exercise.
         return Mount._home_for_dance(self, *args)  # type: ignore[arg-type]
+
+    def _dance_step(self, *args, **kwargs):
+        # The real one, so the dance's per-step goto/slew-wait/rest is what these tests exercise.
+        return Mount._dance_step(self, *args, **kwargs)  # type: ignore[arg-type]
 
     def goto_alt_az(self, alt, az):
         self.gotos.append((alt, az))
