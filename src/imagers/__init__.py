@@ -20,16 +20,16 @@ logger = get_logger(__name__)
 __all__ = ["Imager"]
 
 #: Within this many degrees above the camera's reported set point, it counts as cooled:
-#: `ImagerActivities.CoolingDown` ends and the imager is operational again. Also the margin
+#: `ImagerActivities.CoolingDown` ends and the imager is operational. Also the margin
 #: for warning that PHD2's profile set point differs from `imager.cooler_set_point`.
 COOLING_TOLERANCE_DEGREES: float = 1.0
 
 #: How often the cool-down watcher reads the camera when `imager.temp_check_interval` is unset.
 COOLING_POLL_SECONDS_DEFAULT: float = 10.0
 
-#: Still cooling after this long, the watcher warns once: the set point may be out of the
-#: cooler's reach at this ambient. It keeps waiting -- the imager stays non-operational until
-#: it gets there, which is the point.
+#: Still short of the set point after this long, the watcher logs `DEGRADED cooler=unreached`,
+#: ends `CoolingDown` and the imager becomes operational: a cooler that cannot get there is a
+#: logged degradation, not a unit held unfit for the rest of the session.
 COOLING_SLOW_WARNING_SECONDS: float = 900.0
 
 
@@ -43,6 +43,10 @@ class Imager(ImagerInterface, SwitchedOutlet):
     _initialized = False
     #: The cool-down watcher's last (temperature, set point) reading, for why_not_operational.
     _cooling_reading: tuple[float, float] | None = None
+    #: The current cool-down's verdict: reached the set point, did not, or not yet decided.
+    _cooler_reached_set_point: bool | None = None
+    #: The running cool-down's token: its watcher runs while this is still it.
+    _cool_down: object | None = None
 
     @staticmethod
     def valid_imager_types() -> list[str]:
@@ -204,10 +208,12 @@ class Imager(ImagerInterface, SwitchedOutlet):
         Called whenever the cooler is switched on: by `startup`, by `turn_cooler_on`, and by a
         backend that switches it on itself (PHD2's startup and exposure path). A watcher
         thread reads the camera every `imager.temp_check_interval` seconds and ends the flag
-        once the sensor is within COOLING_TOLERANCE_DEGREES of the set point. While it is up
-        the imager is not operational. One implementation for every backend.
+        once the sensor is within COOLING_TOLERANCE_DEGREES of the set point, or once it has
+        logged that the sensor did not get there (`do_cool_down`). While it is up the imager
+        is not operational. One implementation for every backend. A cool-down already under
+        way, released or not, is not restarted: a broken cooler is not waited for again.
         """
-        if self.is_active(ImagerActivities.CoolingDown):
+        if self.is_active(ImagerActivities.CoolingDown) or self._cool_down is not None:
             return
         # Not before the backend exists: a backend that switches its cooler on during its own
         # construction (inside `__init__`, before `_backend` is assigned) would start a watcher
@@ -215,10 +221,18 @@ class Imager(ImagerInterface, SwitchedOutlet):
         if getattr(self, "_backend", None) is None:
             return
         self._cooling_reading = None
+        self._cooler_reached_set_point = None
+        self._cool_down = cool_down = object()
         self.start_activity(ImagerActivities.CoolingDown)
-        threading.Thread(name="imager-cooldown", target=self.do_cool_down, daemon=True).start()
+        threading.Thread(name="imager-cooldown", target=self.do_cool_down, args=(cool_down,), daemon=True).start()
 
     def end_cooling_down(self) -> None:
+        """The cooler is off, or the camera gone: stop the watcher, and there is no verdict."""
+        self._cool_down = None
+        self._cooler_reached_set_point = None
+        self._end_cooling_down_flag()
+
+    def _end_cooling_down_flag(self) -> None:
         if self.is_active(ImagerActivities.CoolingDown):
             self.end_activity(ImagerActivities.CoolingDown)
 
@@ -228,17 +242,20 @@ class Imager(ImagerInterface, SwitchedOutlet):
         interval = getattr(getattr(conf, "imager", None), "temp_check_interval", None)
         return float(interval) if interval else COOLING_POLL_SECONDS_DEFAULT
 
-    def do_cool_down(self) -> None:
+    def do_cool_down(self, cool_down: object) -> None:
         """End `CoolingDown` once the sensor is within tolerance of the set point.
 
-        Exits, ending the flag, if the backend disconnects (a shutdown). Keeps waiting
-        otherwise -- a set point out of the cooler's reach keeps the imager non-operational,
-        reported in `why_not_operational` and logged once after COOLING_SLOW_WARNING_SECONDS
-        as `DEGRADED cooler=unreached` (see `imagers.cooler`).
+        Still short of it after COOLING_SLOW_WARNING_SECONDS, with a reading from that poll, it
+        logs `DEGRADED cooler=unreached` (see `imagers.cooler`) and ends the flag, with the
+        cooler left on: the imager works on a warm sensor, and its frames say so (`COOLOK`,
+        `imaging.fits_cards`). It keeps watching, and a sensor that gets there late is logged
+        `cooler=regulating` and its frames say that from then on. With no reading it keeps
+        waiting, warned once. It stops when the backend disconnects (a shutdown), the cooler is
+        switched off, or a new cool-down replaces this one (`cool_down`).
         """
         started = time.monotonic()
-        warned = False
-        while self.is_active(ImagerActivities.CoolingDown):
+        warned = released = False
+        while self._cool_down is cool_down:
             if not self._backend.connected:
                 self.end_cooling_down()
                 return
@@ -247,20 +264,27 @@ class Imager(ImagerInterface, SwitchedOutlet):
             except Exception as ex:  # noqa: BLE001 -- a failed read is retried on the next poll
                 logger.warning(f"imager: cool-down could not read the camera: {ex}")
                 temperature = set_point = None
+            if self._cool_down is not cool_down:  # ended or replaced during the read
+                return
+            reading = None
             if temperature is not None and set_point is not None:
-                self._cooling_reading = (float(temperature), float(set_point))
-                if float(temperature) <= float(set_point) + COOLING_TOLERANCE_DEGREES:
-                    self._log_cooler_verdict(CoolerState.Regulating, self._cooling_reading, time.monotonic() - started)
-                    self.end_cooling_down()
+                reading = self._cooling_reading = (float(temperature), float(set_point))
+                if reading[0] <= reading[1] + COOLING_TOLERANCE_DEGREES:
+                    self._log_cooler_verdict(CoolerState.Regulating, reading, time.monotonic() - started)
+                    self._cool_down = None
+                    self._end_cooling_down_flag()
                     return
-            if not warned and time.monotonic() - started > COOLING_SLOW_WARNING_SECONDS:
-                if self._cooling_reading is None:
+            if not released and time.monotonic() - started > COOLING_SLOW_WARNING_SECONDS:
+                if reading is not None:
+                    self._log_cooler_verdict(CoolerState.Unreached, reading, time.monotonic() - started)
+                    logger.warning("imager: cooling issue logged, proceeding with normal operation")
+                    self._end_cooling_down_flag()
+                    released = True
+                elif not warned:
                     logger.warning(
                         f"imager: still cooling after {time.monotonic() - started:.0f}s, with no reading of the camera"
                     )
-                else:
-                    self._log_cooler_verdict(CoolerState.Unreached, self._cooling_reading, time.monotonic() - started)
-                warned = True
+                    warned = True
             time.sleep(self._cooling_poll_seconds)
 
     def _log_cooler_verdict(self, state: CoolerState, reading: tuple[float, float], elapsed_s: float) -> None:
@@ -271,6 +295,12 @@ class Imager(ImagerInterface, SwitchedOutlet):
             logger.warning(f"imager: could not read the cooler power for the cooler verdict: {ex}")
             power = None
         log_cooler_verdict(state, temperature, set_point, power, elapsed_s)
+        self._cooler_reached_set_point = state is CoolerState.Regulating
+
+    @property
+    def cooler_reached_set_point(self) -> bool | None:
+        """The current cool-down's verdict, None until it has one (the `COOLOK` FITS card)."""
+        return self._cooler_reached_set_point
 
     @endpoint(tier=Tier.INTERFACE, completion=Completion.IMMEDIATE)
     def startup(self) -> CanonicalResponse:

@@ -6,7 +6,8 @@ One implementation in the `Imager` wrapper, for every backend:
   when the driver allows), and compares it with the camera's where it cannot (PHD2, whose set
   point comes from its profile), warning on a mismatch;
 - switching the cooler on raises `ImagerActivities.CoolingDown`, and the imager is not
-  operational until the sensor is within COOLING_TOLERANCE_DEGREES of the set point.
+  operational until the sensor is within COOLING_TOLERANCE_DEGREES of the set point, or until
+  the watcher has logged that it did not get there (`DEGRADED cooler=unreached`).
 
 The wrapper is never constructed (that powers outlets and launches a backend); it runs on a
 bare instance over a fake backend, with the activity methods recorded rather than notified.
@@ -62,11 +63,12 @@ class FakeBackend:
 class _NoThread:
     started: list = []
 
-    def __init__(self, name=None, target=None, daemon=None):
+    def __init__(self, name=None, target=None, args=(), daemon=None):
         self.target = target
+        self.args = args
 
     def start(self):
-        _NoThread.started.append(self.target)
+        _NoThread.started.append(lambda: self.target(*self.args))
 
 
 @pytest.fixture(autouse=True)
@@ -75,6 +77,17 @@ def no_thread_no_sleep(monkeypatch):
     monkeypatch.setattr(imagers_module.threading, "Thread", _NoThread)
     monkeypatch.setattr(imagers_module.time, "sleep", lambda _s: None)
     monkeypatch.setattr(imagers_module, "log_usb_link", lambda: None)
+
+
+def _disconnect_after(polls: int, backend: FakeBackend, monkeypatch) -> None:
+    """Bound the watcher: the backend disconnects (a shutdown) after `polls` sleeps."""
+    remaining = iter(range(polls))
+
+    def sleep(_s):
+        if next(remaining, None) is None:
+            backend.connected = False
+
+    monkeypatch.setattr(imagers_module.time, "sleep", sleep)
 
 
 def _imager(backend: FakeBackend, cooler_set_point: float | None = 5.0) -> Imager:
@@ -198,23 +211,193 @@ class TestCoolingDown:
 
         assert len(_NoThread.started) == 1
 
-    def test_an_unreachable_set_point_is_logged_degraded_once_and_keeps_waiting(self, monkeypatch, caplog):
+    def test_an_unreachable_set_point_is_logged_degraded_once_and_the_imager_proceeds(self, monkeypatch, caplog):
         monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
-        backend = FakeBackend(set_point=-30.0, readings=[10.0] * 3)
+        backend = FakeBackend(set_point=5.0, readings=[30.0] * 3)
         imager = _imager(backend)
         imager.start_cooling_down()
-        polls = iter(range(3))
+        _disconnect_after(2, backend, monkeypatch)
+        seen = []
+        sleep = imagers_module.time.sleep
 
-        def sleep(_s):
+        def look_then_sleep(s):
+            seen.append(
+                (
+                    imager.is_active(ImagerActivities.CoolingDown),
+                    imager.operational,
+                    imager.why_not_operational,
+                    imager.cooler_reached_set_point,
+                )
+            )
+            sleep(s)
+
+        monkeypatch.setattr(imagers_module.time, "sleep", look_then_sleep)
+
+        with caplog.at_level("WARNING"):
+            _NoThread.started[0]()
+
+        assert caplog.text.count("DEGRADED cooler=unreached temp=30.0 set-point=5.0") == 1
+        assert caplog.text.count("imager: cooling issue logged, proceeding with normal operation") == 1
+        assert seen[0] == (False, True, [], False)
+        assert backend.cooler_on is True
+
+    def test_a_released_cool_down_is_not_restarted_by_a_re_arm(self, monkeypatch):
+        """`Unit.startup` re-run, PHD2's startup and its guide-path re-arm all call
+        `start_cooling_down` on a cooler that is already on."""
+        monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
+        backend = FakeBackend(set_point=5.0, readings=[30.0] * 3)
+        imager = _imager(backend)
+        imager.start_cooling_down()
+        _disconnect_after(2, backend, monkeypatch)
+        seen = []
+        sleep = imagers_module.time.sleep
+
+        def re_arm_then_sleep(s):
+            imager.start_cooling_down()
+            seen.append((imager.is_active(ImagerActivities.CoolingDown), imager.cooler_reached_set_point))
+            sleep(s)
+
+        monkeypatch.setattr(imagers_module.time, "sleep", re_arm_then_sleep)
+
+        _NoThread.started[0]()
+
+        assert len(_NoThread.started) == 1
+        assert seen[0] == (False, False)
+
+    def test_after_reaching_the_set_point_a_re_arm_starts_a_new_cool_down(self):
+        imager = _imager(FakeBackend(set_point=5.0, readings=[5.0]))
+        imager.start_cooling_down()
+        _NoThread.started[0]()
+
+        imager.start_cooling_down()
+
+        assert len(_NoThread.started) == 2
+        assert imager.is_active(ImagerActivities.CoolingDown)
+
+    def test_a_cool_down_ended_during_the_read_writes_nothing(self):
+        imager = _imager(FakeBackend(set_point=5.0))
+        imager.start_cooling_down()
+
+        class EndedWhileReading(FakeBackend):
+            @property
+            def temperature(self):
+                imager.turn_cooler_off()
+                return 5.0
+
+        imager._backend = EndedWhileReading(set_point=5.0)
+        _NoThread.started[0]()
+
+        assert imager.cooler_reached_set_point is None
+
+    def test_a_sensor_that_gets_there_late_is_recorded_as_reached(self, monkeypatch, caplog):
+        monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
+        imager = _imager(FakeBackend(set_point=5.0, readings=[30.0, 12.0, 5.5]))
+        imager.start_cooling_down()
+
+        with caplog.at_level("INFO"):
+            _NoThread.started[0]()
+
+        assert caplog.text.count("DEGRADED cooler=unreached temp=30.0") == 1
+        assert "cooler=regulating temp=5.5 set-point=5.0" in caplog.text
+        assert imager.cooler_reached_set_point is True
+        assert imager.operational is True
+
+    def test_switching_the_cooler_off_stops_the_watch_and_drops_the_verdict(self, monkeypatch):
+        monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
+        backend = FakeBackend(set_point=5.0, readings=[30.0])
+        imager = _imager(backend)
+        imager.start_cooling_down()
+        monkeypatch.setattr(imagers_module.time, "sleep", lambda _s: imager.turn_cooler_off())
+
+        _NoThread.started[0]()  # one reading only: a second poll would exhaust them
+
+        assert imager.cooler_reached_set_point is None
+        assert backend.cooler_on is False
+
+    def test_a_watcher_replaced_by_a_new_cool_down_stops(self, monkeypatch, caplog):
+        """A cooler switched off and on again within one poll: the first watcher must not
+        carry its own deadline into the new cool-down."""
+        monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
+        backend = FakeBackend(set_point=5.0, readings=[30.0] * 3)
+        imager = _imager(backend)
+        imager.start_cooling_down()
+        imager.end_cooling_down()
+        imager.start_cooling_down()
+        _disconnect_after(1, backend, monkeypatch)
+
+        with caplog.at_level("WARNING"):
+            _NoThread.started[0]()
+
+        assert "cooler=" not in caplog.text
+        assert imager.is_active(ImagerActivities.CoolingDown)
+
+    def test_reaching_the_set_point_is_recorded(self):
+        imager = _imager(FakeBackend(set_point=5.0, readings=[5.0]))
+        imager.start_cooling_down()
+
+        _NoThread.started[0]()
+
+        assert imager.cooler_reached_set_point is True
+
+    def test_there_is_no_verdict_while_cooling(self):
+        imager = _imager(FakeBackend())
+        imager._cooler_reached_set_point = True  # a previous cool-down's verdict
+
+        imager.start_cooling_down()
+
+        assert imager.cooler_reached_set_point is None
+
+    def test_with_no_reading_it_warns_once_and_keeps_waiting(self, monkeypatch, caplog):
+        monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
+        backend = FakeBackend(readings=[RuntimeError("read failed")] * 3)
+        imager = _imager(backend)
+        imager.start_cooling_down()
+        _disconnect_after(3, backend, monkeypatch)
+
+        with caplog.at_level("WARNING"):
+            _NoThread.started[0]()
+
+        assert caplog.text.count("with no reading of the camera") == 1
+        assert "cooler=" not in caplog.text
+        assert "proceeding with normal operation" not in caplog.text
+
+    def test_a_reading_after_the_no_reading_warning_still_gets_its_verdict(self, monkeypatch, caplog):
+        """On PHD2 a cooler that is off reports no set point, so the first polls past the
+        deadline read nothing; once the cooler is on, the unreached set point is still logged."""
+        monkeypatch.setattr(imagers_module, "COOLING_SLOW_WARNING_SECONDS", -1.0)
+        backend = FakeBackend(set_point=5.0, readings=[RuntimeError("read failed"), 30.0, 30.0])
+        imager = _imager(backend)
+        imager.start_cooling_down()
+        _disconnect_after(2, backend, monkeypatch)
+
+        with caplog.at_level("WARNING"):
+            _NoThread.started[0]()
+
+        assert caplog.text.count("DEGRADED cooler=unreached temp=30.0 set-point=5.0") == 1
+        assert not imager.is_active(ImagerActivities.CoolingDown)
+
+    def test_a_stale_reading_does_not_give_a_verdict(self, monkeypatch, caplog):
+        """The last good reading is kept for `why_not_operational`, but past the deadline the
+        verdict, and proceeding, need a reading from this poll."""
+        now = [0.0]
+        monkeypatch.setattr(imagers_module.time, "monotonic", lambda: now[0])
+        backend = FakeBackend(set_point=5.0, readings=[30.0, RuntimeError("read failed")])
+        imager = _imager(backend)
+        imager.start_cooling_down()
+        polls = iter(range(2))
+
+        def sleep(_s):  # the first poll is before the deadline, the second after it
+            now[0] += imagers_module.COOLING_SLOW_WARNING_SECONDS + 1.0
             if next(polls, None) is None:
-                backend.connected = False  # stop after three polls
+                backend.connected = False
 
         monkeypatch.setattr(imagers_module.time, "sleep", sleep)
 
         with caplog.at_level("WARNING"):
             _NoThread.started[0]()
 
-        assert caplog.text.count("DEGRADED cooler=unreached temp=10.0 set-point=-30.0") == 1
+        assert "cooler=unreached" not in caplog.text
+        assert "proceeding with normal operation" not in caplog.text
 
     def test_the_cooler_endpoints_start_and_end_it(self):
         backend = FakeBackend()

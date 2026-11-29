@@ -27,7 +27,7 @@ def _read(what: str, read) -> Any:
 
 
 def unit_fits_cards(unit: Unit | None) -> dict[str, Card]:
-    """The standard cards, with this unit's plan and sky quality, and its focuser and stage."""
+    """The standard cards, with this unit's plan and sky quality, its focuser and stage, and its cooler verdict."""
     if unit is None:
         return _read("the standard cards", standard_fits_cards) or {}
     cards = _read(
@@ -41,4 +41,7 @@ def unit_fits_cards(unit: Unit | None) -> dict[str, Card]:
     stage = _read("the stage position", lambda: unit.stage.position if unit.stage else None)
     if stage is not None:
         cards["STAGEPOS"] = (stage, "FCU stage position")
+    cooled = _read("the cooler verdict", lambda: unit.imager.cooler_reached_set_point if unit.imager else None)
+    if cooled is not None:
+        cards["COOLOK"] = (cooled, "sensor reached the cooler set-point")
     return cards
