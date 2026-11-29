@@ -47,8 +47,16 @@ is pinned in `tests/test_usb_link.py`. It never fails startup (`DECISIONS.md` 20
 
 The cool-down watcher logs the cooler's verdict the same way, once per cool-down:
 `cooler=regulating temp=… set-point=… power=… after=…s` at INFO when the sensor reaches the
-set point, and `DEGRADED cooler=unreached …` at WARNING when it is still short of it after
-`COOLING_SLOW_WARNING_SECONDS`. The line format is pinned in `tests/test_cooler_verdict.py`.
+set point, `DEGRADED cooler=stalled … rate=…C/min` at WARNING when it stops cooling short of
+it (it fell less than `COOLING_STALL_MIN_DROP_DEGREES` over `COOLING_STALL_WINDOW_SECONDS`,
+judged after the first window), and `DEGRADED cooler=unreached …` at WARNING when it is still
+short of it after `COOLING_SLOW_WARNING_SECONDS`, the backstop. The line format is pinned in
+`tests/test_cooler_verdict.py`. After either degraded verdict it logs `imager: cooling issue logged, proceeding with normal
+operation`, ends `CoolingDown` with the cooler left on, and the imager becomes operational.
+The watcher keeps reading the camera: a sensor that gets there late is logged
+`cooler=regulating`. Every frame carries `COOLOK`, the latest verdict as a FITS boolean (`T`
+the sensor reached the set point, `F` it did not); a frame taken before any verdict, or with
+the cooler switched off, has no `COOLOK`.
 
 ## Tests
 

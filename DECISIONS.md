@@ -2,6 +2,48 @@
 
 ---
 
+## [2026-11-29] A cooler that cannot reach its set point is a degradation, not a hang
+
+**Why:** mast04's guide camera has a broken sensor that sits near 30 C against a 5.0 C set point.
+The cool-down watcher logged `DEGRADED cooler=unreached` after 900 s and kept `CoolingDown` up
+for the rest of the session, so the imager and the unit read not operational at every service
+start. On 2026-11-26 and 2026-11-27 a hand patch on the unit skipped the wait so mast04 could
+observe. MAST_unit#436.
+
+**What:** the watcher detects a stall: past the first `COOLING_STALL_WINDOW_SECONDS` (60 s), a
+sensor above the set point plus tolerance that fell less than `COOLING_STALL_MIN_DROP_DEGREES`
+(0.5 C) over the last window logs `DEGRADED cooler=stalled … rate=…C/min`. A fixed deadline,
+`COOLING_SLOW_WARNING_SECONDS` (600 s), stays as the backstop and logs `DEGRADED
+cooler=unreached`. After either verdict `do_cool_down` logs `imager: cooling issue logged,
+proceeding with normal operation` and ends `CoolingDown`; the cooler stays on. A cooler falling
+at 0.5 C/min or faster is not released by the stall rule; one falling slower is, as stalled. A sensor that
+reaches the set point still holds the imager until it does: the full wait on a working camera
+is kept for consistent frames (team decision, 2026-11-29). The verdict needs a reading from the
+same poll, so a stale reading cannot release the imager, and it no longer shares its once-only
+flag with the no-reading warning, which had suppressed it. After the release the watcher keeps
+reading the camera, and a sensor that gets there late is logged `cooler=regulating`. Each
+cool-down has a token, so a watcher whose cool-down was ended (cooler off, disconnect) or
+replaced stops instead of applying its deadline to the next one, and a re-arm of a cooler whose
+cool-down is still watched (a re-run `startup`, PHD2's guide-path re-arm) does not start another
+wait. The latest verdict is kept on the imager (`cooler_reached_set_point`, cleared when
+the cooler is switched off) and every frame carries it as `COOLOK` (`imaging.fits_cards`, on
+both the PHD2 and the ZWO/ASCOM write paths), beside the existing `CCD-TEMP` and `SET-TEMP`.
+
+**Implications:** a unit with a dead cooler is operational about two minutes after start (a
+60 s grace, then one 60 s window), and its frames say they were taken warm. The 600 s backstop catches a cooler that
+keeps falling fast enough not to stall but has still not arrived (1 C/min from 20 C). Healthy units reached 5 C in
+0-170 s over 2026-10-19 to 2026-11-28 (mast01-03 and mast05, about 90 starts). The stall
+constants were checked on cold starts of mast01-05 on 2026-11-29 (5 C set point): healthy
+coolers fell 3.7-4.2 C/min and arrived at 148-151 s; mast01 (bottoms at 9.0 C) stalled at 329 s
+and mast04 (flat near 32 C) at 197 s. The sensor reads in steps of about 0.4 C, so 0.5 C is the
+floor for the drop. A cooler released warm
+logs `cooler=regulating` if it gets there later, and `COOLOK` turns `T`. After a release the watcher polls the camera for the rest of the
+session, at `imager.temp_check_interval`. An earlier suggestion to become operational at
+10-15 C, above the set point, was considered and set aside. `COOLOK` reflects the cool-down's
+verdict; regulation lost after it is still MAST_unit#375.
+
+---
+
 ## [2026-11-16] Each kept solve leaves a star map: the stars it extracted and the stars it used
 
 **Why:** the unit kept only the solved FITS, so nothing showed which stars astrometry.net found or

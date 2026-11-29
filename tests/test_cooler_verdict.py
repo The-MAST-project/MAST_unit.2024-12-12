@@ -18,7 +18,7 @@ from imagers.cooler import CoolerState, log_cooler_verdict
 
 #: What a scraper keys on. Changing the line means changing this, which is the point.
 VERDICT = re.compile(
-    r"^(?:DEGRADED )?cooler=(regulating|unreached) temp=(-?\d+\.\d) set-point=(-?\d+\.\d) "
+    r"^(?:DEGRADED )?cooler=(regulating|unreached|stalled) temp=(-?\d+\.\d) set-point=(-?\d+\.\d) "
     r"power=(\d+|unknown) after=(\d+)s"
 )
 
@@ -30,11 +30,11 @@ def _message(caplog) -> tuple[str, str]:
 
 def test_a_set_point_not_reached_is_logged_degraded(caplog):
     with caplog.at_level("INFO"):
-        log_cooler_verdict(CoolerState.Unreached, 47.7, 5.0, 100.0, 900.4)
+        log_cooler_verdict(CoolerState.Unreached, 47.7, 5.0, 100.0, 180.4)
 
     level, message = _message(caplog)
     assert level == "WARNING"
-    assert message.startswith("DEGRADED cooler=unreached temp=47.7 set-point=5.0 power=100 after=900s ")
+    assert message.startswith("DEGRADED cooler=unreached temp=47.7 set-point=5.0 power=100 after=180s ")
     assert VERDICT.match(message)
 
 
@@ -45,6 +45,16 @@ def test_a_set_point_reached_is_logged_healthy(caplog):
     level, message = _message(caplog)
     assert level == "INFO"
     assert message == "cooler=regulating temp=5.4 set-point=5.0 power=31 after=412s"
+    assert VERDICT.match(message)
+
+
+def test_a_stalled_cooler_is_logged_degraded_with_its_rate(caplog):
+    with caplog.at_level("INFO"):
+        log_cooler_verdict(CoolerState.Stalled, 29.8, 5.0, 100.0, 125.0, rate_per_minute=-0.04)
+
+    level, message = _message(caplog)
+    assert level == "WARNING"
+    assert message.startswith("DEGRADED cooler=stalled temp=29.8 set-point=5.0 power=100 after=125s rate=-0.04C/min ")
     assert VERDICT.match(message)
 
 
@@ -80,7 +90,12 @@ def _imager(backend) -> Imager:
     active = {True}
     imager.is_active = lambda _activity: bool(active)
     imager.end_activity = lambda _activity, **_: active.clear()
+    imager._cool_down = object()
     return imager
+
+
+def _watch(imager: Imager) -> None:
+    imager.do_cool_down(imager._cool_down)
 
 
 @pytest.fixture
@@ -99,7 +114,7 @@ def test_the_watcher_logs_unreached_with_the_cooler_power(caplog, one_poll):
     one_poll(backend)
 
     with caplog.at_level("WARNING"):
-        _imager(backend).do_cool_down()
+        _watch(_imager(backend))
 
     assert "DEGRADED cooler=unreached temp=47.7 set-point=5.0 power=100 " in caplog.text
 
@@ -109,7 +124,7 @@ def test_a_failed_power_read_still_logs_the_verdict(caplog, one_poll):
     one_poll(backend)
 
     with caplog.at_level("WARNING"):
-        _imager(backend).do_cool_down()
+        _watch(_imager(backend))
 
     assert "DEGRADED cooler=unreached temp=47.7 set-point=5.0 power=unknown " in caplog.text
 
@@ -119,7 +134,7 @@ def test_the_watcher_logs_regulating_when_it_reaches_the_set_point(caplog, one_p
     one_poll(backend)
 
     with caplog.at_level("INFO"):
-        _imager(backend).do_cool_down()
+        _watch(_imager(backend))
 
     assert "cooler=regulating temp=5.4 set-point=5.0 power=100 " in caplog.text
     assert "DEGRADED" not in caplog.text
