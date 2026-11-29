@@ -20,12 +20,15 @@ reading the camera, and a sensor that gets there late is logged `cooler=regulati
 cool-down has a token, so a watcher whose cool-down was ended (cooler off, disconnect) or
 replaced stops instead of applying its deadline to the next one, and a re-arm of a cooler whose
 cool-down is still watched (a re-run `startup`, PHD2's guide-path re-arm) does not start another
-900 s wait. The latest verdict is kept on the imager (`cooler_reached_set_point`, cleared when
+wait. The latest verdict is kept on the imager (`cooler_reached_set_point`, cleared when
 the cooler is switched off) and every frame carries it as `COOLOK` (`imaging.fits_cards`, on
 both the PHD2 and the ZWO/ASCOM write paths), beside the existing `CCD-TEMP` and `SET-TEMP`.
 
-**Implications:** a unit with a dead cooler is operational 15 minutes after start, and its frames
-say they were taken warm. After a release the watcher polls the camera for the rest of the
+**Implications:** `COOLING_SLOW_WARNING_SECONDS` drops from 900 s to 180 s, so a unit with a dead
+cooler is operational 3 minutes after start, and its frames say they were taken warm. Healthy
+units reached 5 C in 0-170 s over 2026-10-19 to 2026-11-28 (mast01-03 and mast05, about 90
+starts), so a slow daytime start can be released warm; it then logs `cooler=regulating` once
+it gets there and `COOLOK` turns `T`. After a release the watcher polls the camera for the rest of the
 session, at `imager.temp_check_interval`. An earlier suggestion to become operational at
 10-15 C, above the set point, was considered and set aside. `COOLOK` reflects the cool-down's
 verdict; regulation lost after it is still MAST_unit#375.

@@ -30,7 +30,7 @@ COOLING_POLL_SECONDS_DEFAULT: float = 10.0
 #: Still short of the set point after this long, the watcher logs `DEGRADED cooler=unreached`,
 #: ends `CoolingDown` and the imager becomes operational: a cooler that cannot get there is a
 #: logged degradation, not a unit held unfit for the rest of the session.
-COOLING_SLOW_WARNING_SECONDS: float = 900.0
+COOLING_SLOW_WARNING_SECONDS: float = 180.0
 
 
 class Imager(ImagerInterface, SwitchedOutlet):

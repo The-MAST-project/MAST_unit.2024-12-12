@@ -30,11 +30,11 @@ def _message(caplog) -> tuple[str, str]:
 
 def test_a_set_point_not_reached_is_logged_degraded(caplog):
     with caplog.at_level("INFO"):
-        log_cooler_verdict(CoolerState.Unreached, 47.7, 5.0, 100.0, 900.4)
+        log_cooler_verdict(CoolerState.Unreached, 47.7, 5.0, 100.0, 180.4)
 
     level, message = _message(caplog)
     assert level == "WARNING"
-    assert message.startswith("DEGRADED cooler=unreached temp=47.7 set-point=5.0 power=100 after=900s ")
+    assert message.startswith("DEGRADED cooler=unreached temp=47.7 set-point=5.0 power=100 after=180s ")
     assert VERDICT.match(message)
 
 
