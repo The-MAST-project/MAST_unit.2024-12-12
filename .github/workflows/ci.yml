@@ -120,7 +120,12 @@ jobs:
         # -ra surfaces skips: test_imager_backend_imports.py guards on win32com, and a
         # skip there would mean pywin32 failed to install rather than that the test is
         # inapplicable -- on a Windows runner it must actually run.
-        run: python -m pytest tests/ -q -ra
+        #
+        # --durations=25 lists the slowest 25 test phases (setup, call, teardown) at the
+        # end of the log. The job takes about four minutes, nearly all of it this step and
+        # the install, and the log said only "1581 passed in 161s"; this is what says
+        # which tests the time goes on. It changes nothing about what runs or passes.
+        run: python -m pytest tests/ -q -ra --durations=25
 
   lint:
     name: lint
