@@ -124,8 +124,14 @@ jobs:
         # --durations=25 lists the slowest 25 test phases (setup, call, teardown) at the
         # end of the log. The job takes about four minutes, nearly all of it this step and
         # the install, and the log said only "1581 passed in 161s"; this is what says
-        # which tests the time goes on. It changes nothing about what runs or passes.
-        run: python -m pytest tests/ -q -ra --durations=25
+        # which tests the time goes on.
+        #
+        # test_flux_metering.py is not run here: flux metering no longer runs on the
+        # units (the active code has moved to MAST_spec), and this one file took about 88 s
+        # of the 161 s -- 17 of the 25 slowest tests, each walking a simulated spiral through
+        # real aperture photometry. The tests and src/flux_metering/ are still in the tree;
+        # remove --ignore when they are retired together, or to run them again.
+        run: python -m pytest tests/ -q -ra --durations=25 --ignore=tests/test_flux_metering.py
 
   lint:
     name: lint
