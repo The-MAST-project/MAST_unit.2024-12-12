@@ -45,6 +45,45 @@ COMPONENTS_SETTLE_TIMEOUT_SECONDS = 180.0
 filer = Filer(logger)
 
 
+def _valid_samples(result: PS3FocusAnalysisResult) -> list[tuple[float, float]]:
+    """``(position, diameter)`` of the samples ps3cli measured, by position."""
+    return sorted(
+        (s.focus_position, s.star_rms_diameter_pixels)
+        for s in result.focus_samples or []
+        if s.is_valid
+        and s.focus_position is not None
+        and s.star_rms_diameter_pixels is not None
+        and math.isfinite(s.star_rms_diameter_pixels)
+    )
+
+
+def focus_solution_problem(result: PS3FocusAnalysisResult) -> str | None:
+    """Why a ps3cli solution is not to be trusted, or ``None`` when it is.
+
+    Trusted when the sweep brackets focus: the vertex lies inside the sampled range and
+    the smallest star is not at either end of it (so it takes three valid samples). ``tolerance`` is not a test of the fit:
+    it is the depth of focus, ``sqrt(0.05) * d0 / sqrt(a)``, which widens with the seeing
+    (#237). A missing or NaN ``tolerance`` still marks a degenerate fit.
+    """
+    if result.tolerance is None:
+        return "tolerance is None"
+    if math.isnan(result.tolerance):
+        return "tolerance is NaN"
+    if result.best_focus_position is None:
+        return "no best focus position"
+    samples = _valid_samples(result)
+    if not samples:
+        return "no valid samples"
+    lowest, highest = samples[0][0], samples[-1][0]
+    if not lowest <= result.best_focus_position <= highest:
+        return f"best focus {result.best_focus_position:.0f} is outside the sweep {lowest:.0f}..{highest:.0f}"
+    smallest = min(range(len(samples)), key=lambda i: samples[i][1])
+    if smallest in (0, len(samples) - 1):
+        position, diameter = samples[smallest]
+        return f"the smallest stars ({diameter:.2f} px at {position:.0f}) are at the sweep's edge"
+    return None
+
+
 class AutofocusResult:
     success: bool
     best_position: float | None
@@ -107,8 +146,8 @@ class Autofocuser:
         ] = None,
         exposure: float | None = 5,  # seconds
         start_position: (int | None) = None,  # when None, start from know-as-good position
-        ticks_per_step: int | None = 50,  # focuser ticks per step
-        number_of_images: int | None = 5,
+        ticks_per_step: int | None = None,  # focuser ticks per step; None: autofocus.spacing
+        number_of_images: int | None = None,  # None: autofocus.images
     ):
         """
 
@@ -422,18 +461,20 @@ class Autofocuser:
                     + f"{self.latest_result.tolerance=}"
                 )
 
-                error = None
-                if self.latest_result.tolerance is None:
-                    error = "tolerance is None"
-                elif math.isnan(self.latest_result.tolerance):
-                    error = "tolerance is NaN"
-                elif self.latest_result.tolerance > max_tolerance:
-                    error = f"tolerance {self.latest_result.tolerance} is higher than {max_tolerance=}"
+                error = focus_solution_problem(self.latest_result)
                 if error:
                     self.log_and_store_error(f"{op}: {error=}, ignoring analysis result")
 
                     self.save_analysis(autofocus_folder, status=status, errors=[error])
                     continue  # next try_number
+
+                assert self.latest_result.tolerance is not None
+                if self.latest_result.tolerance > max_tolerance:
+                    warning = (
+                        f"tolerance {self.latest_result.tolerance:.1f} is higher than {max_tolerance=}: "
+                        "a wide depth of focus, not a poor fit; accepted"
+                    )
+                    logger.warning(f"{op}: {warning}")
 
                 if self.latest_result.best_focus_position is not None:
                     self.save_analysis(autofocus_folder, status=status)
@@ -486,7 +527,7 @@ class Autofocuser:
         # `try_number == max_tries - 1` was also true of a run that SOLVED on its last try,
         # and with max_tries=1 of every run that solved at all.
         if not solved:
-            msg = f"{op}: could not achieve {max_tolerance=} within {max_tries=}"
+            msg = f"{op}: could not achieve a trusted focus solution within {max_tries=}"
             self.log_and_store_error(msg)
             boxed_log(logger=logger, lines=[msg], level=logging.ERROR)
             self._abandon_run()

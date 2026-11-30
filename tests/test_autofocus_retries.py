@@ -37,7 +37,7 @@ import pytest
 from autofocusing import Autofocuser
 from common.activities import UnitActivities
 from common.config.rois import SkyRoiConfig
-from focus_analysis import PS3AutofocusStatus, PS3FocusAnalysisResult
+from focus_analysis import PS3AutofocusStatus, PS3FocusAnalysisResult, PS3FocusSample
 
 KNOWN_AS_GOOD = 25000
 ENTRY_POSITION = 24800
@@ -172,6 +172,7 @@ class Unit:
 
 
 def _solved(position: float = 25024.6) -> PS3AutofocusStatus:
+    """A trusted solution: its sweep brackets `position`, smallest stars in the middle."""
     return PS3AutofocusStatus(
         is_running=False,
         analysis_result=PS3FocusAnalysisResult(
@@ -182,6 +183,14 @@ def _solved(position: float = 25024.6) -> PS3AutofocusStatus:
             vcurve_a=0.002,
             vcurve_b=-100.0,
             vcurve_c=1.2e6,
+            focus_samples=[
+                PS3FocusSample(
+                    is_valid=True,
+                    focus_position=position + offset * TICKS_PER_STEP,
+                    star_rms_diameter_pixels=15.0 + abs(offset),
+                )
+                for offset in range(-(IMAGES // 2), IMAGES // 2 + 1)
+            ],
         ),
     )
 
