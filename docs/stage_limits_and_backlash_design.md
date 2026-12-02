@@ -248,7 +248,7 @@ Prevention (§5–§6) is structural, so a switch-hit should not happen in norma
 homing quirk, a hardware fault, or an out-of-band move could still trip one, so the driver
 detects and recovers rather than sitting jammed. This automates the manual procedure encoded
 in `stage_config_to_release_limit_switch.cfg`, whose homing does **drive-to-switch →
-stand-off-500 → zero** with EMF feedback so it works even when the encoder loop is faulted.
+stand-off → zero**.
 
 **Detection.** On a move, if the controller reports `MVCMD_ERROR` and/or the position is at/beyond
 an ender while a target was elsewhere, treat it as a switch-hit.
@@ -259,13 +259,8 @@ an ender while a target was elsewhere, treat it as a switch-hit.
 2. **Standoff**: a small relative move *away* from the tripped switch — a positive move off the
    lower switch (mirrors the profile's `standoff = 500`), bounded so it cannot run into the
    opposite end. Enough to physically clear the switch.
-3. If the encoder/closed loop refuses the standoff (a faulted-feedback state is exactly why the
-   recovery profile switches to EMF): temporarily set `Feedback_type = EMF` via
-   `set_engine_settings` (read-modify-write), perform the standoff, then **restore
-   `ENCODER`**. This is the one place the recovery path writes engine settings; it is transient
-   and always restored (and does **not** `save_settings` — it is a runtime state, not EEPROM).
-4. **Re-home** to re-establish a clean zero off the switch (the profile's purpose), then report
-   the original move as failed so the caller (e.g. the acquirer) does not proceed on bad state.
+3. **Re-home** to re-establish a clean zero off the switch, then report the original move as
+   failed so the caller (e.g. the acquirer) does not proceed on bad state.
 
 **Guards.** The release is rate-limited / attempt-capped (do not oscillate against a switch);
 after N failed releases the stage goes non-operational with a loud error for a human. The
@@ -298,8 +293,8 @@ All of §5, §6, §8 are unit-testable with the existing fake-stage pattern (no 
   low target → pre-position clamped to `travel_min` (asserts the emitted commands are never
   `< travel_min`); abort after leg 1 → reports incomplete, rests at `P`.
 - **Direction under stale position** → defaults to antiplay (from-above).
-- **Recovery**: simulated `MVCMD_ERROR` → stop/clear/standoff/(EMF toggle+restore)/re-home
-  sequence, attempt cap, non-operational after N failures.
+- **Recovery**: simulated `MVCMD_ERROR` → stop/clear/standoff/re-home sequence, attempt cap,
+  non-operational after N failures.
 
 On-hardware validation (one unit, then fleet): confirm `travel_min`/`travel_max` against where
 the enders actually trip; confirm a from-above move to `park_position` no longer approaches the
