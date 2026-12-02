@@ -1,18 +1,20 @@
-# Stage soft limits, driver-side backlash compensation, and switch recovery
+# Stage soft limits, driver-side backlash compensation, and switch-safe moves
 
 Status: design (not yet implemented)
 Scope: `MAST_unit` — `src/stage.py` (the fold-mirror translation stage driver) and
 `common/config/stage.py` (the values the driver reads).
 Related: GitHub issue #442 (stage overshoots `min` into the lower limit switch); #412
 (move waits for *stop*, not *arrival*); the two XILab controller profiles
-`src/stage_config_for_observations.cfg` and `src/stage_config_to_release_limit_switch.cfg`.
+`src/stage_config_for_observations.cfg` and `src/stage_config_to_release_limit_switch.cfg`
+(stale, kept only as a record of prior manual setup).
 
 ## 1. Motivation
 
-The stage is a Standa **8MT167-25** motorized translation stage (25 mm travel, 0.25 mm
-lead-screw pitch), driven by a Standa 8SMC USB controller over a COM port, configured as a
-**DC servo with an encoder** (`EngineType=DC`, `DriverType=INTEGRATE`, `Feedback_type=ENCODER`).
-Two problems motivate this work:
+The stage is a Standa **8MT173-20DCE2** motorized translation stage (20 mm travel per the
+Standa model designation; DC motor with an integrated encoder — the `DCE2` suffix, confirmed
+live by `EngineType=DC`), driven by a Standa 8SMC USB controller over a COM port, configured
+as a **DC servo with an encoder** (`EngineType=DC`, `DriverType=INTEGRATE`,
+`Feedback_type=ENCODER`). Two problems motivate this work:
 
 1. **Controllers drift.** Reading two live controllers (mast05, mast08) showed 137 of 163
    settings identical but 26 differing — including, critically, the controller's **antiplay
@@ -36,16 +38,16 @@ The fix is to move the relevant behavior into the **driver** — where it is one
 unit-testable implementation across the fleet — and to reduce the controller to a few
 reconciled-and-asserted values.
 
-### Measured facts this design rests on (session of 2026-12-01)
+### Measured facts this design rests on (session of 2026-12-01/02)
 
 | Fact | Value | Source |
 |---|---|---|
-| Stage model / travel | 8MT167-25, **25 mm** | Standa datasheet (verified), `[Stage]` catalog |
-| Lead-screw pitch | 0.25 mm | datasheet; matches controller |
+| Stage model | **8MT173-20DCE2** (DC + encoder, 20 mm) | config DB — `Config().get_unit().stage.model`; uniform across mast00–mast08 |
 | Antiplay distance (overshoot) | **3300** steps (mast05), 3291 (mast08) | live `get_engine_settings` |
 | Antiplay enabled? | mast05 **yes**, mast08 **no** | live `EngineFlags & ENGINE_ANTIPLAY` |
 | Lower switch trips at | ~**−1990 … −2062** | unit logs (mast01/02/03) |
 | Usable travel in command units | ~0 … ~**335000** | live `get_edges_settings` (L≈6600, R≈334900) |
+| `BorderFlags.BORDER_IS_ENCODER` | **clear** on mast08 | live `get_edges_settings` |
 | Encoder placement | motor-side (can't see screw backlash) | `Position`≈`EncPosition` lockstep |
 
 A consequence of the last row: the **true mechanical play cannot be measured electronically**
@@ -53,6 +55,12 @@ A consequence of the last row: the **true mechanical play cannot be measured ele
 not a measured one — we take the fleet's existing ~3300 as a conservative figure (presumably
 ≥ the real play, with margin). Because the driver *clamps* its own overshoot (see §6), a
 generous distance is safe.
+
+Note on the model: an earlier draft of this note named the stage `8MT167-25` (25 mm) from a
+stale XILab `[Stage]` section. The config DB is authoritative and says `8MT173-20DCE2` for
+every production unit (mast00–mast08); the `8MT167-25LS-MEn1` is a different stage that only
+the workshop unit `mastw` carries. No design number changes — they are all measured in
+command units, not derived from a datasheet.
 
 ## 2. Goals and non-goals
 
@@ -63,32 +71,41 @@ generous distance is safe.
   switch-safe.
 - A small, explicit set of **critical controller values** reconciled into the controller at
   init — writing EEPROM **only when a value actually differs** from our config.
-- Automatic recovery if a switch is ever tripped anyway (defense-in-depth).
+- A move that stops short of its target is reported as a **failure**, not a success (#412), so
+  bad state never propagates to the caller.
 
 **Non-goals**
 - Normalizing cosmetic controller values (the sub-0.5 % speed/accel jitter) — not worth the
   EEPROM wear or the sync burden.
 - Measuring the true mechanical play (not possible with the motor-side encoder; out of scope).
+- **Automatic switch-release / self-recovery** — dropped. A tripped switch is surfaced as a
+  failure for the existing move-error handling, not silently auto-corrected (§7).
 - Changing the homing reference or the physical wiring.
 
 ## 3. Where each value lives (the three tiers)
 
 | Tier | Values | Mechanism |
 |---|---|---|
-| **A. Controller-reconciled** | antiplay enable = **off**; `Feedback_type` = ENCODER; `MicrostepMode`; `StepsPerRev` | Read at init; **write EEPROM only if different** (§5). These must live in the controller and must be identical fleet-wide. |
+| **A. Controller-reconciled** | antiplay enable = **off**; `BorderFlags.BORDER_IS_ENCODER` = **clear**; `Feedback_type` = ENCODER; `MicrostepMode`; `StepsPerRev`; `home_standoff` | Read at init; **write EEPROM only if different** (§5). These must live in the controller and must be identical fleet-wide. |
 | **B. Controller-asserted (read-only)** | `EngineType` (DC), `DriverType` (INTEGRATE), `Encoder CountsPerTurn`, **protection ratings** (critical current/voltage/temperature) | Read at init; **warn loudly on mismatch, never auto-write** — a difference means wrong hardware/provisioning (or, for ratings, values we have not yet pinned from the datasheet), and a blind write could drive the motor wrongly. |
-| **C. Driver-internal** | `travel_min`, `travel_max`, `backlash_distance`, `park_position`, settle tolerances | Our config (`common/config/stage.py`), **read live** at point of use — never snapshotted into an instance attribute (the #214 live-config rule in `CLAUDE.md`). Never written to the controller. |
+| **C. Driver-internal** | `travel_min`, `travel_max`, `backlash_distance`, `park_position`, settle tolerances | Driver-maintained defaults **keyed by model** (as today's per-FCU-version constants), selected by `stage.model` read live from config; a per-unit config value may override, read live at point of use (the #214 rule in `CLAUDE.md`). Never written to the controller. |
 
 Antiplay-off (tier A) is the **precondition** for driver-side antiplay: if the controller
 also antiplays, the two overshoots compound and the switch bug returns worse. That is why the
 enable flag is the one behavioral value we insist on reconciling.
 
+`BORDER_IS_ENCODER` (tier A) is cleared so the driver routes onto its own per-model travel
+limits rather than the controller's stored borders: `stage.py` branches on exactly this bit
+(`src/stage.py:407`) and takes the model-defaults else-branch when it is clear. We clear
+**only** this bit; `BORDER_STOP_LEFT` / `BORDER_STOP_RIGHT` are left as found.
+
 ### The maintained config set (proposed defaults)
 
-In `common/config/stage.py`, per FCU version (v1/v2) unless a unit genuinely differs:
+The driver holds these per-model defaults, keyed by `stage.model` (read live from config to pick
+the row — equivalent to today's per-FCU-version constants), unless a unit genuinely differs:
 
 ```
-# Tier C — driver-internal, the authority for movement validation and antiplay (per FCU version)
+# Tier C — driver-internal defaults, keyed by model; the authority for movement validation and antiplay
 travel_min        : int    # lowest commandable position (soft floor); INDEPENDENT of the park.
 #                            The post-home zero sits ~home_standoff above the switch (Section 4),
 #                            so travel_min >= 0 is inherently clear of it. Recommend 0 (or a small margin).
@@ -106,7 +123,10 @@ backlash_low_frac : float = 0.30   # below the cap, overshoot is this fraction o
 
 # Tier A — reconciled into the controller at init (write EEPROM only if different)
 antiplay_enabled  : bool  = False          # ENGINE_ANTIPLAY must be OFF (driver owns antiplay)
-feedback_type     : str   = "ENCODER"      # normal operation (not left in EMF from a recovery)
+border_is_encoder : bool  = False          # edges_settings.BorderFlags: clear BORDER_IS_ENCODER so the
+#                                            driver uses its per-model travel limits, not the controller's
+#                                            stored borders (stage.py else-branch). STOP_LEFT/STOP_RIGHT left as found.
+feedback_type     : str   = "ENCODER"      # normal operation feedback mode
 microstep_mode    : int   = 9              # 1/256; the step<->distance mapping
 steps_per_rev     : int   = 200
 home_standoff     : int                    # HomeDelta: homing backs off this far from the switch
@@ -125,8 +145,8 @@ critical_temp     : int                    #   are confirmed (Q4)
 
 `travel_min` / `travel_max` / `park_position` are expressed in the controller's **command
 units** (what `command_move` takes — the fine ~0…335000 range), not millimetres, and are
-defined **per FCU version** (v1/v2). Concrete numbers are chosen empirically (§4) and validated
-on one unit before fleet rollout.
+defined **per model** (keyed on `stage.model`). Concrete numbers are chosen empirically (§4)
+and validated on one unit before fleet rollout.
 
 ## 4. The coordinate frame: the standoff defines zero
 
@@ -150,17 +170,18 @@ fleet-wide makes "position N" mean the *same physical place* on every unit — w
 consistency this whole design is after. Without it, `park = 100` lands at slightly different
 physical spots per controller.
 
-Soft-limit values (in command units, per FCU version):
+Soft-limit values (in command units, per model):
 - `travel_min` = **0** (the post-home zero), or a small positive margin. Independent of the park.
-- `travel_max` = below the upper switch with margin — proposed **~334000** (live right border
-  ~334900; the old FCU-v2 constant 343544 is too high and is retired here).
+- `travel_max` = **334,900** — the measured live right border. The old FCU-v2 constant 343544
+  is too high and is retired here.
 
 Both must be **confirmed on real hardware** (home, then creep toward each end and read where the
 ender trips) before trusting them fleet-wide. The controller's own `edges` are read at init as a
-drift check, but **our config wins** — we do not derive the range from the controller. (Honest
-caveat: the controller reports `LeftBorder ≈ 6617`, which does not square with moves reaching
-100 and overshooting to −2000, so the exact border semantics need a hardware check. The design
-does not depend on resolving it — we rely on our own floor plus the standoff buffer.)
+drift check, but **our config wins** — we do not derive the range from the controller, and
+clearing `BORDER_IS_ENCODER` (§3, §5) routes the driver onto its per-model limits regardless of
+the stored `LeftBorder`/`RightBorder` (`src/stage.py:407` else-branch). So the controller's
+reported `LeftBorder ≈ 6617` — which does not square with moves reaching 100 and overshooting to
+−2000 — **does not affect us**; the design relies on our own floor plus the standoff buffer.
 
 ## 5. Controller reconciliation at init — write only on difference
 
@@ -186,7 +207,8 @@ Key points:
 - **EEPROM is written only when at least one tier-A value is wrong, and then exactly once**
   (`command_save_settings` has limited write endurance — never save on a clean boot).
 - `set_*_settings` writes a **whole** struct, so each change is read-modify-write to avoid
-  clobbering sibling fields.
+  clobbering sibling fields. For `BorderFlags` specifically, reconciliation clears **only** the
+  `BORDER_IS_ENCODER` bit and preserves `BORDER_STOP_LEFT` / `BORDER_STOP_RIGHT` as found.
 - This is idempotent: a second boot finds everything matching and writes nothing.
 - Tier B never writes; a mismatch there is surfaced as a loud warning for a human/provisioning
   to resolve (e.g. a controller that comes back configured as a stepper, or with the wrong
@@ -234,89 +256,71 @@ safe regardless.
 **Abort between legs.** If aborted after the down-leg, the mirror rests at `P` (≥ `travel_min`,
 so safe) but short of `T`; the move reports **incomplete**, not success.
 
-## 7. Verify arrival, not just stop (prerequisite)
+## 7. Verify arrival, not just stop
 
 Backlash's two-leg move, and any honest error reporting, require knowing the stage **arrived**,
 not merely **stopped**. Today `_move_stage`/the acquirer conclude on *stop*, so a switch-hit is
 logged as "stage now at −2062 ('min')" and the acquisition proceeds with the mirror in the
-wrong place (#412). The move path must gate completion on `|position − target| ≤ tolerance`;
-a stop far from target is a **loud failure**, which also arms the recovery in §8.
+wrong place (#412). The move path must gate completion on `|position − target| ≤ tolerance`; a
+stop far from target is a **loud failure**, handled by the existing move-error path
+(`_clear_mvcmd_error` and the normal error reporting) and propagated up so the caller (e.g. the
+acquirer) does not proceed on bad state. There is **no** automatic switch-release (§2 non-goals):
+with prevention structural (§5–§6), a switch-hit means something is wrong that a human should
+see, not something the driver should quietly home away.
 
-## 8. Auto-release on switch-hit (defense-in-depth)
-
-Prevention (§5–§6) is structural, so a switch-hit should not happen in normal operation. But a
-homing quirk, a hardware fault, or an out-of-band move could still trip one, so the driver
-detects and recovers rather than sitting jammed. This automates the manual procedure encoded
-in `stage_config_to_release_limit_switch.cfg`, whose homing does **drive-to-switch →
-stand-off → zero**.
-
-**Detection.** On a move, if the controller reports `MVCMD_ERROR` and/or the position is at/beyond
-an ender while a target was elsewhere, treat it as a switch-hit.
-
-**Release sequence.**
-1. `command_stop()` to clear the running command, then the existing `_clear_mvcmd_error`
-   (command_stop ×3) to clear the latched error.
-2. **Standoff**: a small relative move *away* from the tripped switch — a positive move off the
-   lower switch (mirrors the profile's `standoff = 500`), bounded so it cannot run into the
-   opposite end. Enough to physically clear the switch.
-3. **Re-home** to re-establish a clean zero off the switch, then report the original move as
-   failed so the caller (e.g. the acquirer) does not proceed on bad state.
-
-**Guards.** The release is rate-limited / attempt-capped (do not oscillate against a switch);
-after N failed releases the stage goes non-operational with a loud error for a human. The
-recovery never runs *toward* the tripped switch, and the standoff is clamped to the soft range.
-
-## 9. Interactions and contracts
+## 8. Interactions and contracts
 
 - **Live config.** Every tier-C value is read through the component's live `conf` property at
   point of use, never cached in `__init__` (the #214 gotcha; `tests/test_config_is_live.py`
   enforces this at the AST level). A multi-step move may bind `conf = self.conf` once at entry
   (stable within one configuration generation) and use that view for the whole move.
-- **Activity flags.** Antiplay and recovery are internal to a move; they run under the existing
+- **Activity flags.** Antiplay is internal to a move; it runs under the existing
   `StageActivities.Moving` / `Homing` flags. No new activity-flag member is needed, so no
   cross-repo `common/activities.py` change (and none of its append-only hazards).
 - **No new endpoints.** This changes the internals of `move_absolute` / `move_relative` /
   `move_to_preset` and the init path; the HTTP surface is unchanged, so no
   `docs/adding-an-endpoint.md` update and no contract-test impact beyond the move internals.
-- **Homing untouched** except for the recovery re-home, which uses the existing home path.
+- **Homing untouched** by this design.
 
-## 10. Testing (off-hardware first)
+## 9. Testing (off-hardware first)
 
-All of §5, §6, §8 are unit-testable with the existing fake-stage pattern (no hardware):
+All of §5, §6 and §7 are unit-testable with the existing fake-stage pattern (no hardware):
 
 - **Reconciliation**: a fake controller returning assorted settings → assert writes happen
   **only** for differing tier-A values, `save_settings` called **once** when any differ and
-  **never** when all match, tier-B mismatches warn without writing.
+  **never** when all match, tier-B mismatches warn without writing. In particular, assert
+  `BORDER_IS_ENCODER` is cleared while `BORDER_STOP_LEFT` / `BORDER_STOP_RIGHT` are preserved.
 - **Soft limits**: `move_absolute`/`move_relative`/`move_to_preset` reject out-of-range targets;
   `move_relative` with a large negative `amount` is now rejected (was unguarded).
 - **Backlash**: from-below → single move, no overshoot; from-above → two legs ending upward;
   low target → pre-position clamped to `travel_min` (asserts the emitted commands are never
   `< travel_min`); abort after leg 1 → reports incomplete, rests at `P`.
 - **Direction under stale position** → defaults to antiplay (from-above).
-- **Recovery**: simulated `MVCMD_ERROR` → stop/clear/standoff/re-home sequence, attempt cap,
-  non-operational after N failures.
+- **Arrival check**: a stop short of target → reported as a failure, not success (#412).
 
 On-hardware validation (one unit, then fleet): confirm `travel_min`/`travel_max` against where
 the enders actually trip; confirm a from-above move to `park_position` no longer approaches the
-switch; deliberately trip the switch and confirm auto-release recovers.
+switch.
 
-## 11. Phasing
+## 10. Phasing
 
-1. **Config + reconciliation** (tier A/B/C schema; init read-compare-write-once; assertions).
-   No behavior change to moves yet; lands the consistency and the antiplay-off precondition.
-2. **Soft limits + arrival check** (§6.1, §7) at the move chokepoints. Closes the `move_relative`
+1. **Config + reconciliation** (tier A/B/C schema; init read-compare-write-once, including
+   clearing `BORDER_IS_ENCODER`; assertions). No behavior change to moves yet; lands the
+   consistency and the antiplay-off precondition.
+2. **Soft limits + arrival check** (§6, §7) at the move chokepoints. Closes the `move_relative`
    gap and makes a switch-hit loud. Safe on its own.
 3. **Driver-side backlash** (§6.4) once antiplay-off is reconciled fleet-wide (so no double
    overshoot during rollout).
-4. **Auto-release recovery** (§8) as the defense-in-depth backstop.
 
 Each phase is independently useful and independently testable.
 
-## 12. Decisions
+## 11. Decisions
 
 1. **Antiplay-off** — RESOLVED: reconcile via **app EEPROM write** (write-if-different, §5).
    Antiplay-off is **tier A**.
-2. **`travel_min`/`travel_max`** — RESOLVED: **per FCU version** (v1/v2).
+2. **`travel_min`/`travel_max`** — RESOLVED: **per model** (keyed on the config `stage.model`;
+   structure identical to today's per-FCU-version defaults). `travel_max = 334,900` (the
+   measured live right border).
 3. **`park_position` antiplay** — RESOLVED: **no special-casing; `travel_min` is independent of
    the park.** The Q5 formula + `travel_min` clamp handle any target generically (park = 50, 100,
    1000, ...); a low park gets a small, harmless antiplay leg. `travel_min` is a fixed soft floor
@@ -328,3 +332,9 @@ Each phase is independently useful and independently testable.
    `round(0.30 · T)`. Self-switch-safe (overshoot bottom `> 0` for all `T > 0`); full
    compensation for every precision target (`T > 3300`), graceful partial degradation only in
    the park region.
+6. **Encoder-border enforcement** — RESOLVED: clear **only** `BORDER_IS_ENCODER` (tier A); leave
+   `BORDER_STOP_LEFT` / `BORDER_STOP_RIGHT` as found. The driver then uses its per-model travel
+   limits (`src/stage.py:407` else-branch), not the controller's stored borders.
+7. **Auto-release on switch-hit** — RESOLVED: **dropped**. A stop-short is reported as a failure
+   (#412 arrival check, §7) and handled by the existing move-error path; the driver does not
+   auto-home off a tripped switch.
