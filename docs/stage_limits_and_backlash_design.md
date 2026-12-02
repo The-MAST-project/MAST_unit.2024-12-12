@@ -88,7 +88,7 @@ command units, not derived from a datasheet.
 |---|---|---|
 | **A. Controller-reconciled** | antiplay enable = **off**; `BorderFlags.BORDER_IS_ENCODER` = **clear**; `Feedback_type` = ENCODER; `MicrostepMode`; `StepsPerRev`; `home_standoff` | Read at init; **write EEPROM only if different** (§5). These must live in the controller and must be identical fleet-wide. |
 | **B. Controller-asserted (read-only)** | `EngineType` (DC), `DriverType` (INTEGRATE), `Encoder CountsPerTurn`, **protection ratings** (critical current/voltage/temperature) | Read at init; **warn loudly on mismatch, never auto-write** — a difference means wrong hardware/provisioning (or, for ratings, values we have not yet pinned from the datasheet), and a blind write could drive the motor wrongly. |
-| **C. Driver-internal** | `travel_min`, `travel_max`, `backlash_distance`, `park_position`, settle tolerances | Driver-maintained defaults **keyed by model** (as today's per-FCU-version constants), selected by `stage.model` read live from config; a per-unit config value may override, read live at point of use (the #214 rule in `CLAUDE.md`). Never written to the controller. |
+| **C. Driver-internal** | `travel_min`, `travel_max`, `backlash_distance`, `park_position` | **Pure driver constants, keyed by model** (as today's per-FCU-version constants), selected by `stage.model` read live from config. **No config override.** Never written to the controller. |
 
 Antiplay-off (tier A) is the **precondition** for driver-side antiplay: if the controller
 also antiplays, the two overshoots compound and the switch bug returns worse. That is why the
@@ -101,8 +101,11 @@ limits rather than the controller's stored borders: `stage.py` branches on exact
 
 ### The maintained config set (proposed defaults)
 
-The driver holds these per-model defaults, keyed by `stage.model` (read live from config to pick
-the row — equivalent to today's per-FCU-version constants), unless a unit genuinely differs:
+The driver holds these per-model defaults as **constants**, keyed by `stage.model` (read live from
+config to pick the row — equivalent to today's per-FCU-version constants). There is **no config
+override**: the only stage-config inputs the driver reads are `model` (selects the row) and the two
+fields that already exist on `StageConfig` — `presets` (sky/spec targets) and `close_enough` (the
+arrival/settle tolerance). The per-model defaults below are not in config.
 
 ```
 # Tier C — driver-internal defaults, keyed by model; the authority for movement validation and antiplay
