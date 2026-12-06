@@ -136,10 +136,12 @@ border_is_encoder : bool  = False          # edges_settings.BorderFlags: clear B
 feedback_type     : str   = "ENCODER"      # normal operation feedback mode
 microstep_mode    : int   = 9              # 1/256; the step<->distance mapping
 steps_per_rev     : int   = 200
-home_standoff     : int                    # HomeDelta: homing backs off this far from the switch
+home_standoff     : int   = 2000           # HomeDelta: homing backs off this far from the switch
 #                                            and zeroes THERE, so the switch sits at -home_standoff.
-#                                            Reconciled fleet-wide (was 2004 vs 2000) so 'position N'
-#                                            means the same physical place on every unit (Section 4).
+#                                            Pinned fleet-wide to 2000 (live was 2004/2004/2000) so
+#                                            'position N' is the same physical place everywhere (Section 4).
+#                                            Fixed-reconcile: written if the controller differs; NOT
+#                                            re-measured per home (unlike XILab's set_zero script).
 
 # Tier B — asserted only (warn on mismatch, never written)
 engine_type       : str   = "DC"
@@ -166,16 +168,18 @@ Every other position — `travel_min`, `park_position`, `travel_max` — is meas
 zero. So `park` and the standoff are not in tension; they are points on the same ruler. A park
 at 100 clears the switch by `100 + home_standoff`.
 
-The live standoff is **~2000** (`Home_position.standoff` = 2004 on mast05, 2000 on mast08) —
-*not* the 500 in the stale `..._to_release_limit_switch.cfg`. That is exactly why the switch
+The live standoff is **~2000** (`HomeDelta` = 2004 on mast00, 2004 on mast05, 2000 on mast08) —
+*not* the 500 in the stale `..._to_release_limit_switch.cfg`. It is **pinned to 2000** fleet-wide. That is exactly why the switch
 trips at ~−2000 and why the old antiplay overshoot to −3200 reached it. The practical upshot:
 **position 0 already sits ~2000 steps above the switch**, so any `travel_min ≥ 0` is clear of it
 by that buffer, for *any* park value.
 
-**This is why `home_standoff` is reconciled (tier A).** It drifted (2004 vs 2000); pinning it
-fleet-wide makes "position N" mean the *same physical place* on every unit — which is the
+**This is why `home_standoff` is reconciled (tier A).** It drifted (2004 vs 2000); **pinning it
+fleet-wide to 2000** makes "position N" mean the *same physical place* on every unit — which is the
 consistency this whole design is after. Without it, `park = 100` lands at slightly different
-physical spots per controller.
+physical spots per controller. The standoff must still clear the switch; 2000 is comfortably
+above the ~70-count trip band and matches the value that reliably clears it today — it is **not**
+shrunk (a tiny standoff could zero while the switch is still active).
 
 Soft-limit values (in command units, per FCU version — the model resolves the version; the values
 below are **FCU-v2**, for `8MT173-20DCE2`):
@@ -332,8 +336,9 @@ Each phase is independently useful and independently testable.
 3. **`park_position` antiplay** — RESOLVED: **no special-casing; `travel_min` is independent of
    the park.** The Q5 formula + `travel_min` clamp handle any target generically (park = 50, 100,
    1000, ...); a low park gets a small, harmless antiplay leg. `travel_min` is a fixed soft floor
-   (recommend 0). Related: `home_standoff` is added to tier A so the whole coordinate frame — and
-   thus every limit/park value — is consistent fleet-wide (Section 4).
+   (recommend 0). Related: `home_standoff` is added to tier A, **pinned to 2000** (fixed-reconcile,
+   not re-measured), so the whole coordinate frame — and thus every limit/park value — is
+   consistent fleet-wide (Section 4).
 4. **Protection ratings** (`Maximum_ratings.*`) — RESOLVED: **tier B** (assert-only, never
    written); revisit only if canonical datasheet values are later adopted.
 5. **`backlash_distance`** — RESOLVED: target-dependent — `3300` if `T > 3300`, else
