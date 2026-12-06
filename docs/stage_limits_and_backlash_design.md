@@ -59,8 +59,10 @@ generous distance is safe.
 Note on the model: an earlier draft of this note named the stage `8MT167-25` (25 mm) from a
 stale XILab `[Stage]` section. The config DB is authoritative and says `8MT173-20DCE2` for
 every production unit (mast00–mast08); the `8MT167-25LS-MEn1` is a different stage that only
-the workshop unit `mastw` carries. No design number changes — they are all measured in
-command units, not derived from a datasheet.
+the workshop unit `mastw` carries. The driver maps each model to an FCU version
+(`8MT173-20DCE2`→v2, `8MT167-25LS-MEn1`→v1; `src/stage.py:375`), and the per-FCU-version defaults
+follow from that. No design number changes — they are all measured in command units, not derived
+from a datasheet.
 
 ## 2. Goals and non-goals
 
@@ -88,7 +90,7 @@ command units, not derived from a datasheet.
 |---|---|---|
 | **A. Controller-reconciled** | antiplay enable = **off**; `BorderFlags.BORDER_IS_ENCODER` = **clear**; `Feedback_type` = ENCODER; `MicrostepMode`; `StepsPerRev`; `home_standoff` | Read at init; **write EEPROM only if different** (§5). These must live in the controller and must be identical fleet-wide. |
 | **B. Controller-asserted (read-only)** | `EngineType` (DC), `DriverType` (INTEGRATE), `Encoder CountsPerTurn`, **protection ratings** (critical current/voltage/temperature) | Read at init; **warn loudly on mismatch, never auto-write** — a difference means wrong hardware/provisioning (or, for ratings, values we have not yet pinned from the datasheet), and a blind write could drive the motor wrongly. |
-| **C. Driver-internal** | `travel_min`, `travel_max`, `backlash_distance`, `park_position` | **Pure driver constants, keyed by model** (as today's per-FCU-version constants), selected by `stage.model` read live from config. **No config override.** Never written to the controller. |
+| **C. Driver-internal** | `travel_min`, `travel_max`, `backlash_distance`, `park_position` | **Pure driver constants, keyed by FCU version** (v1/v2), as today. The stage **model** (from config, `stage.model`) defines the FCU version via the existing `match` (`src/stage.py:375`); so the lookup is **model → FCU version → values**. **No config override.** Never written to the controller. |
 
 Antiplay-off (tier A) is the **precondition** for driver-side antiplay: if the controller
 also antiplays, the two overshoots compound and the switch bug returns worse. That is why the
@@ -101,14 +103,16 @@ limits rather than the controller's stored borders: `stage.py` branches on exact
 
 ### The maintained config set (proposed defaults)
 
-The driver holds these per-model defaults as **constants**, keyed by `stage.model` (read live from
-config to pick the row — equivalent to today's per-FCU-version constants). There is **no config
-override**: the only stage-config inputs the driver reads are `model` (selects the row) and the two
-fields that already exist on `StageConfig` — `presets` (sky/spec targets) and `close_enough` (the
-arrival/settle tolerance). The per-model defaults below are not in config.
+The driver holds these defaults as **constants, keyed by FCU version** (v1/v2), as today. The stage
+**model** — read live from config (`stage.model`) — defines the FCU version via the existing
+`match self.conf.model` (`src/stage.py:375`: `8MT167-25LS-MEn1`→v1, `8MT173-20DCE2`→v2; unknown →
+non-operational), and the values then follow from the FCU version. There is **no config override**:
+the only stage-config inputs the driver reads are `model` (which resolves the FCU version) and the
+two fields that already exist on `StageConfig` — `presets` (sky/spec targets) and `close_enough`
+(the arrival/settle tolerance). The defaults below are not in config.
 
 ```
-# Tier C — driver-internal defaults, keyed by model; the authority for movement validation and antiplay
+# Tier C — driver-internal defaults, keyed by FCU version (the model resolves the version); the authority for movement validation and antiplay
 travel_min        : int    # lowest commandable position (soft floor); INDEPENDENT of the park.
 #                            The post-home zero sits ~home_standoff above the switch (Section 4),
 #                            so travel_min >= 0 is inherently clear of it. Recommend 0 (or a small margin).
@@ -148,8 +152,8 @@ critical_temp     : int                    #   are confirmed (Q4)
 
 `travel_min` / `travel_max` / `park_position` are expressed in the controller's **command
 units** (what `command_move` takes — the fine ~0…335000 range), not millimetres, and are
-defined **per model** (keyed on `stage.model`). Concrete numbers are chosen empirically (§4)
-and validated on one unit before fleet rollout.
+defined **per FCU version** (v1/v2), which the model resolves (§3). Concrete numbers are chosen
+empirically (§4) and validated on one unit before fleet rollout.
 
 ## 4. The coordinate frame: the standoff defines zero
 
@@ -173,7 +177,8 @@ fleet-wide makes "position N" mean the *same physical place* on every unit — w
 consistency this whole design is after. Without it, `park = 100` lands at slightly different
 physical spots per controller.
 
-Soft-limit values (in command units, per model):
+Soft-limit values (in command units, per FCU version — the model resolves the version; the values
+below are **FCU-v2**, for `8MT173-20DCE2`):
 - `travel_min` = **0** (the post-home zero), or a small positive margin. Independent of the park.
 - `travel_max` = **334,900** — the measured live right border. The old FCU-v2 constant 343544
   is too high and is retired here.
@@ -321,9 +326,9 @@ Each phase is independently useful and independently testable.
 
 1. **Antiplay-off** — RESOLVED: reconcile via **app EEPROM write** (write-if-different, §5).
    Antiplay-off is **tier A**.
-2. **`travel_min`/`travel_max`** — RESOLVED: **per model** (keyed on the config `stage.model`;
-   structure identical to today's per-FCU-version defaults). `travel_max = 334,900` (the
-   measured live right border).
+2. **`travel_min`/`travel_max`** — RESOLVED: **per FCU version** (v1/v2), as today; the config
+   `stage.model` resolves the FCU version (existing `match`, `src/stage.py:375`). For FCU-v2
+   (`8MT173-20DCE2`), `travel_max = 334,900` — the measured live right border, retiring 343544.
 3. **`park_position` antiplay** — RESOLVED: **no special-casing; `travel_min` is independent of
    the park.** The Q5 formula + `travel_min` clamp handle any target generically (park = 50, 100,
    1000, ...); a low park gets a small, harmless antiplay leg. `travel_min` is a fixed soft floor
