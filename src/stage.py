@@ -24,7 +24,7 @@ from common.endpoints import Completion, Tier, add_api_route, endpoint, register
 from common.interfaces.components import Component
 from common.mast_logging import get_logger
 from common.models.statuses import StageDrive, StageStatus
-from common.utils import RepeatTimer, Timeout, boxed_log, function_name, time_stamp
+from common.utils import RepeatTimer, Timeout, function_name, time_stamp
 from stage_port import release_xilab
 
 if TYPE_CHECKING:
@@ -173,10 +173,10 @@ class StagePresetPosition(Enum):
     Max = "max"
 
 
-#: How far from the end of travel the `Min` preset stays. On limit-switch borders `min_travel` is 0,
-#: which is the switch itself; parking the mirror exactly there leans on it. `Min` is therefore
-#: `max(min_travel, MIN_PRESET_CLEARANCE)`. `Middle` is still computed from the real `min_travel`.
-MIN_PRESET_CLEARANCE = 100
+#: How many times `ontimer` re-nudges a move that stopped short of its target (stationary but not
+#: `close_enough`) before declaring the move failed (#412). A real stop-short is then loud, not an
+#: endless re-issue.
+MAX_MOVE_NUDGES = 2
 
 #: Where the stage is sent on startup. Deliberately not an enum member: as an alias of `Sky`
 #: it published a duplicate "sky" in the OpenAPI enum, and it is a policy choice rather than
@@ -323,7 +323,10 @@ class Stage(Component, SwitchedOutlet):
             StagePresetPosition.Spec: self.conf.presets.spec,
         }
         if self.min_travel is not None and self.max_travel is not None:
-            presets[StagePresetPosition.Min] = max(self.min_travel, MIN_PRESET_CLEARANCE)
+            # `Min` is the park position (mirror fully out of the frame), a per-FCU-version
+            # constant inside [travel_min, travel_max]; it is reachable from above (the backlash
+            # pre-position clamps to travel_min). `Middle`/`Max` stay travel-derived.
+            presets[StagePresetPosition.Min] = self._defaults.park_position
             presets[StagePresetPosition.Max] = self.max_travel
             presets[StagePresetPosition.Middle] = int((self.max_travel - self.min_travel) / 2)
         return presets
@@ -357,6 +360,10 @@ class Stage(Component, SwitchedOutlet):
         self.target: int | None = None
         self.min_travel: int | None = None
         self.max_travel: int | None = None
+        self._move_plan: list[int] = []        # remaining command_move legs after the current one (Phase 3)
+        self._leg_target: int | None = None    # the leg currently commanded (self.target stays the final dest)
+        self._move_error: str | None = None    # why the last move failed, surfaced via why_not_operational (#412)
+        self._move_nudges: int = 0             # bounded re-nudge count for a stationary-but-off-target leg
 
         self.info = {}
         self._was_shut_down = False
@@ -702,6 +709,12 @@ class Stage(Component, SwitchedOutlet):
     def homing_error(self) -> str | None:
         """Why the last homing failed, or None if it succeeded (or none has finished yet)."""
         return self._homing_error
+
+    @property
+    def move_error(self) -> str | None:
+        """Why the last move failed (stopped short of its target, #412), or None. Cleared when a
+        new move starts and when a move completes close enough to its target."""
+        return self._move_error
 
     def _advance_homing(self, hw_status: status_t, read_after_homing_began: bool) -> None:
         """Finish a homing from the timer: zero once stopped, or stop it once it has run too long."""
@@ -1123,35 +1136,54 @@ from pyximc import *
 
         if not self.is_moving:
             if self.is_active(StageActivities.Moving):
-                if self.is_stationary and not self.close_enough(self.target):
-                    #
-                    # The stage has been at the same position for a while,
-                    # but it is not close enough to the target position.
-                    # Try to nudge it to the target position.
-                    #
-                    boxed_log(
-                        logger,
-                        [
-                            "Stage is stationary, but not close enough to target: ",
-                            f"{self.position} != {self.target} (CLOSE_ENOUGH={self.conf.close_enough})",
-                            f"Moving to {self.target} again",
-                        ],
-                        center=True,
-                    )
-                    assert self.target is not None
-                    self.move_absolute(self.target)
-
-                elif self.close_enough(self.target):
-                    self.target = None
-                    self.end_activity(StageActivities.Moving)
+                if self.close_enough(self._leg_target):
+                    # The current leg arrived. If legs remain (the from-above final approach),
+                    # issue the next; otherwise the whole move is done.
+                    if self._move_plan:
+                        nxt = self._move_plan.pop(0)
+                        logger.info(f"{op}: reached pre-position {self._leg_target}, final approach to {nxt}")
+                        with self.stage_lock:
+                            self._call("command_move", nxt, 0)
+                        self._leg_target = nxt
+                        self.latest_positions.clear()
+                        self.ticks_at_start = self.position
+                        self.is_moving = True
+                        self._move_nudges = 0
+                    else:
+                        self.target = None
+                        self._leg_target = None
+                        self._move_error = None
+                        self.end_activity(StageActivities.Moving)
                 elif (hw_status.MvCmdSts & MvcmdStatus.MVCMD_ERROR) != 0:
+                    # Stopped short with a controller error (e.g. a limit-switch or encoder-border
+                    # hit): a LOUD failure, not a silent "arrived at the wrong place" (#412).
+                    self._move_error = f"move to {self.target} stopped at {self.position} with MVCMD_ERROR"
+                    logger.error(f"{op}: {self._move_error}")
+                    self._move_plan = []
                     self.end_activity(StageActivities.Moving)
-                    logger.error(
-                        f"{op}: move command 0x{hw_status.MvCmdSts & MvcmdStatus.MVCMD_NAME_BITS:08X} "
-                        + "ended with MVCMD_ERROR"
-                    )
                     with self.stage_lock:
                         self._clear_mvcmd_error(hw_status)
+                elif self.is_stationary and not self.close_enough(self._leg_target):
+                    # Stationary and off-target with no error: re-nudge a bounded number of times,
+                    # then give up loudly rather than re-issue forever (#412).
+                    if self._move_nudges < MAX_MOVE_NUDGES:
+                        self._move_nudges += 1
+                        logger.warning(
+                            f"{op}: stationary at {self.position} but leg target is {self._leg_target}; "
+                            + f"nudge {self._move_nudges}/{MAX_MOVE_NUDGES}"
+                        )
+                        with self.stage_lock:
+                            self._call("command_move", self._leg_target, 0)
+                        self.latest_positions.clear()
+                        self.is_moving = True
+                    else:
+                        self._move_error = (
+                            f"move to {self.target} did not reach {self._leg_target} after "
+                            + f"{MAX_MOVE_NUDGES} nudges (stuck at {self.position})"
+                        )
+                        logger.error(f"{op}: {self._move_error}")
+                        self._move_plan = []
+                        self.end_activity(StageActivities.Moving)
 
             if self.is_active(StageActivities.StartingUp) and self.close_enough(self.presets[STARTUP_PRESET]):
                 self.end_activity(StageActivities.StartingUp)
@@ -1297,6 +1329,35 @@ from pyximc import *
 
         return self.move_absolute(preset_position)
 
+    def _validate_target(self, position: int) -> str | None:
+        """None if `position` is within the soft travel range, else why it is rejected (#412)."""
+        if self.min_travel is None or self.max_travel is None:
+            return "travel limits unknown"
+        if not (self.min_travel <= position <= self.max_travel):
+            return f"out of range: {self.min_travel} <= position <= {self.max_travel} (got {position})"
+        return None
+
+    def _backlash_distance(self, target: int) -> int:
+        """From-above overshoot distance (Q5): the full cap above it, a fraction of the target below."""
+        d = self._defaults
+        return d.backlash_full if target > d.backlash_full else round(d.backlash_low_frac * target)
+
+    def _move_legs(self, target: int, current: int | None) -> list[int]:
+        """The `command_move` legs for a move to `target`.
+
+        From below (or current unknown): a single leg. From above: a pre-position
+        `P = max(target - backlash, travel_min)` then the target, so the final approach is upward
+        (takes up the screw backlash) and never goes below `travel_min`. Antiplay is off on the
+        controller (tier A), so a commanded leg lands where sent -- the driver owns the overshoot.
+        """
+        if current is not None and current <= target:
+            return [target]
+        # from-above, or current unknown -> treat as from-above (the safe default; position reads
+        # can be stale, #150). A misclassified from-below is harmless: antiplay-off lands exactly.
+        assert self.min_travel is not None
+        p = max(target - self._backlash_distance(target), self.min_travel)
+        return [target] if p >= target else [p, target]
+
     def move_absolute(self, position: int | str):
         op = function_name()
 
@@ -1318,23 +1379,30 @@ from pyximc import *
             logger.info(f"{op}: not moving, {self.position=} is close enough to {position=}")
             return CanonicalResponse_Ok
 
-        if self.max_travel is None or self.min_travel is None:
-            return CanonicalResponse(errors=["cannot move - min_travel or max_travel is None"])
-
-        if not (self.min_travel <= position < self.max_travel):
-            return CanonicalResponse(errors=[f"out of range: {self.min_travel} <= position < {self.max_travel}"])
+        err = self._validate_target(position)
+        if err is not None:
+            return CanonicalResponse(errors=[f"{op}: {err}"])
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse(errors=[f"{op}: homing in progress; a move now would cut it short"])
+
+        # Plan the legs: a from-above move gets a driver-side backlash pre-position, then the
+        # target; `ontimer` issues the remaining legs as each arrives (Phase 3). The first leg is
+        # issued here.
+        legs = self._move_legs(position, self.position)
+        self._move_plan = legs[1:]
+        self._move_error = None
+        self._move_nudges = 0
+        first = legs[0]
         try:
             with self.stage_lock:
                 assert ximclib
-                response = self._call("command_move", position, 0)
+                response = self._call("command_move", first, 0)
                 if response != Result.Ok:
-                    msg = f"{op}: Failed to start stage move absolute (command_move({self.device}, {position}), {response=}"
+                    msg = f"{op}: command_move({self.device}, {first}) returned {RESULT_MAP.get(response, response)}"
                     logger.error(msg)
                     return CanonicalResponse(errors=[msg])
         except Exception as ex:
-            msg = f"{op}: Failed to start stage move absolute (command_move({self.device}, {position}), {ex=}"
+            msg = f"{op}: command_move({self.device}, {first}) raised {ex!r}"
             logger.exception(msg)
             return CanonicalResponse(errors=[msg])
 
@@ -1343,7 +1411,8 @@ from pyximc import *
         # has started (#150).
         self.latest_positions.clear()
         self.ticks_at_start = self.position
-        self.target = position
+        self.target = position  # the overall destination (status and callers read this)
+        self._leg_target = first  # the leg currently commanded; `ontimer` tracks arrival on it
         self.motion_start_time = datetime.datetime.now(datetime.UTC)
         # Set HERE, not left to `ontimer`. `is_moving` is refreshed only by that 2-second
         # poll, so between issuing the command and the next tick it still reads False --
@@ -1353,7 +1422,8 @@ from pyximc import *
         # transit. The flag now means "a move has been commanded and not yet observed to
         # finish", which is what every caller already assumed it meant.
         self.is_moving = True
-        self.start_activity(StageActivities.Moving, details=[f"from {self.position} to {self.target}"])
+        details = f"from {self.position} to {position}" + (f" (via {first})" if self._move_plan else "")
+        self.start_activity(StageActivities.Moving, details=[details])
 
         return CanonicalResponse_Ok
 
@@ -1376,22 +1446,10 @@ from pyximc import *
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse(errors=[f"{op}: homing in progress; a move now would cut it short"])
 
-        try:
-            self.target = current_position + amount
-            self.is_moving = True  # before the command, for the reason in `move_absolute`
-            self.start_activity(StageActivities.Moving, details=[f"from {self.position} to {self.target}"])
-            with self.stage_lock:
-                assert ximclib
-                response = self._call("command_movr", amount, 0)
-            if response != Result.Ok:
-                msg = f"Failed to start stage move (command_movr({self.device}, {amount})"
-                logger.error(f"{op}: " + msg)
-                return CanonicalResponse(errors=[msg])
-        except Exception as ex:
-            msg = f"{op}: Failed to start stage move relative (command_movr({self.device}, {amount}), {ex=}"
-            logger.exception(msg)
-            return CanonicalResponse(errors=[msg])
-        return CanonicalResponse_Ok
+        # Resolve to an absolute target and join the common path. This is what finally gives a
+        # relative move the same range validation (#412 -- it had none and could drive past a
+        # limit) and the same from-above backlash as every other move.
+        return self.move_absolute(current_position + amount)
 
     @endpoint(tier=Tier.INTERFACE, completion=StageActivities.Aborting)
     def abort(self):
@@ -1452,6 +1510,8 @@ from pyximc import *
                 ret.append(f"{label}: homing")
             elif self._homing_error is not None:
                 ret.append(f"{label}: homing failed: {self._homing_error}")
+            elif self._move_error is not None:
+                ret.append(f"{label}: last move failed: {self._move_error}")
             elif self.is_moving:
                 # `at_preset` is False while moving; "not at a preset" would read like a fault.
                 ret.append(f"{label}: moving to '{self.target_preset_name()}'")

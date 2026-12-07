@@ -388,10 +388,11 @@ def profile_case(expected_before: int, expected_after: int):
 
 
 def stage_presets_case():
-    from stage import MIN_PRESET_CLEARANCE, StagePresetPosition
+    from stage import _FCU_DEFAULTS, FcuVersion, StagePresetPosition
 
     stage = object.__new__(component("stage", "Stage"))
     stage.min_travel, stage.max_travel = None, None
+    stage._defaults = _FCU_DEFAULTS[FcuVersion.v2]  # park_position feeds the `Min` preset (Phase 2)
     unit = with_unit_conf(stage, "unit", "stage", stage_config())
     before = {StagePresetPosition.Sky: 190000, StagePresetPosition.Spec: 321297}
 
@@ -402,7 +403,7 @@ def stage_presets_case():
     after = {
         StagePresetPosition.Sky: 191000,
         StagePresetPosition.Spec: 321297,
-        StagePresetPosition.Min: MIN_PRESET_CLEARANCE,
+        StagePresetPosition.Min: _FCU_DEFAULTS[FcuVersion.v2].park_position,
         StagePresetPosition.Max: 343544,
         StagePresetPosition.Middle: 171772,
     }
