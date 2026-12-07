@@ -231,12 +231,23 @@ move reports **incomplete**, not success.
 
 ## 7. Verify arrival, not just stop
 
-Backlash's two-leg move and honest error reporting require knowing the stage **arrived**. Today
-`_move_stage`/the acquirer conclude on *stop*, so a switch-hit is logged as "stage now at −2062
-('min')" and acquisition proceeds with the mirror wrong (#412). Completion must gate on
-`|position − target| ≤ close_enough`; a stop far from target is a **loud failure**, handled by the
-existing move-error path (`_clear_mvcmd_error` + normal reporting) and propagated up. There is **no**
-automatic switch-release (§2): a switch-hit means something a human should see.
+Backlash's two-leg move and honest error reporting require knowing the stage **arrived**, not merely
+stopped. A stop short of target — a switch/border hit or a persistent stall — used to be logged as
+"stage now at −2062 ('min')" while acquisition proceeded with the mirror wrong (#412). Two halves,
+both now in place:
+
+- **Detection (driver).** `ontimer` ends a move only when `|position − target| ≤ close_enough`. A stop
+  short with `MVCMD_ERROR`, or stationary off-target past a bounded re-nudge (`MAX_MOVE_NUDGES`),
+  records `Stage.move_error` (also surfaced in `why_not_operational`) and ends the `Moving` activity.
+  `move_error` is **not a lockout**: it clears when the next move is commanded and on any arrival
+  (including the already-there `close_enough` branch), and move commands gate on `detected`/`connected`,
+  not `operational`, so a recovery move is always commandable.
+- **Refusal (every consumer).** Each path that moves the stage to a preset and then assumes it got
+  there now refuses to proceed on a refused **or** stopped-short move: the acquirer (`_move_stage`,
+  the FCU-v2 mirror-out/SPEC phases), `autofocusing._run_autofocus` (→ Sky),
+  `focus_on_star._position_stage` (→ Sky/Spec) and `flux_metering._position_folding_mirror` (→ SPEC).
+
+There is **no** automatic switch-release (§2): a stop-short means something a human should see.
 
 ## 8. Interactions and contracts
 
@@ -275,6 +286,10 @@ home-blocking. Still to confirm per-unit at rollout: that each unit homes and pa
 3. **Driver-side backlash** (§6) once antiplay-off is reconciled fleet-wide.
 
 Each phase is independently useful and testable.
+
+**Status (2026-12-07):** all three phases are implemented and validated on mast00 (MAST_unit#448),
+together with the §7 arrival check wired into all four stage-preset consumers (acquirer, autofocus,
+focus_on_star, flux_metering).
 
 ## 11. Decisions
 
@@ -326,3 +341,12 @@ moves; every setting restored, **no EEPROM save**:
    (Home shown red, stopped at the border, left-limit marker on, **no** "homed" indicator) and
    **self-cleared** on the next move-away (no manual clear). XILab also **preserved** our RAM border
    settings across its session. ⇒ the Option-B XILab footgun is benign.
+
+8. **Phases 2–3 end-to-end (full unit app, same controller).** With the driver running: a from-above
+   move to the `min` preset went two-leg — `190000 → 1100 (via 1000)` → "reached pre-position 1000,
+   final approach to 1100" — landing **exactly** at 1100; a from-above `move_relative` likewise
+   (`101100 → 51100 via 47800`); from-below moves were single-leg. An out-of-range `move_relative`
+   (`−5000` at 1100, target −3900) was **refused by the driver** (`out of range: 1000 <= position <=
+   334000`), not left to the border. The encoder-border was enabled after home and cleared on
+   `shutdown()` (both logged). The full unit test suite — including the §7 stop-short checks for all
+   four consumers — passes on mast00 (real Windows + ximc).
