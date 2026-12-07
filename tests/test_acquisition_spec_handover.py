@@ -93,7 +93,6 @@ def _acquire(fcu_version, monkeypatch, results=None, refuse=None, skip_sky=False
     a = object.__new__(Acquirer)
     a.unit = unit
     unit.acquirer = unit.required_acquirer = a
-    monkeypatch.setattr(a, "_cancellable_sleep", lambda seconds: True)
     monkeypatch.setattr(acquirer_module, "time", SimpleNamespace(monotonic=unit.clock.monotonic, sleep=lambda s: None))
 
     acquisition = _acquisition(skip_sky=skip_sky)

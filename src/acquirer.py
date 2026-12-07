@@ -172,22 +172,10 @@ class Acquirer:
         Clearing the flag is how everything here is stopped, and `solve_and_correct`
         already polls it through `parent_activity`, so a cancellation landing during a
         SOLVE was always honoured. What it was not honoured during is everything between
-        the solves: the stage moves, the `is_moving` spins and the flat five-second
-        settles. That is most of an acquisition's wall-clock time, and the likeliest
-        moment for an operator to give up on one.
+        the solves: the stage moves and the `is_moving` spins. That is most of an
+        acquisition's wall-clock time, and the likeliest moment for an operator to give up on one.
         """
         return not self.unit.is_active(UnitActivities.Acquiring)
-
-    def _cancellable_sleep(self, seconds: float, poll: float = 0.2) -> bool:
-        """Sleep, returning False the moment the acquisition is cancelled."""
-        deadline = time.monotonic() + seconds
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return not self._cancelled()
-            if self._cancelled():
-                return False
-            time.sleep(min(poll, remaining))
 
     def _await_stage(self) -> bool:
         """Wait out a stage move, returning False if cancelled while it runs."""
@@ -297,10 +285,11 @@ class Acquirer:
         return None
 
     def _move_stage(self, op: str, preset: StagePresetPosition, acquisition_exposure_series) -> str | None:
-        """Move the stage to `preset` and wait until it has stopped and settled.
+        """Move the stage to `preset` and wait until it has arrived (not merely stopped).
 
         None when it is there; else why not, with the acquisition already unwound (a cancel
-        as `ACQUISITION_CANCELLED`, a refused move as its reason).
+        as `ACQUISITION_CANCELLED`, a refused or stopped-short move as its reason). No fixed
+        settle -- arrival is the stage's `Moving` activity ending within `close_enough` (#412).
         """
         response = self.unit.required_stage.move_to_preset(preset)
         # `move_to_preset` answers with a CanonicalResponse; an error is a refusal (not
@@ -324,10 +313,10 @@ class Acquirer:
             logger.error(f"{op}: {failure}")
             self._unwind_failed_phase(acquisition_exposure_series)
             return failure
-        logger.info("sleeping additional 5 seconds to let the stage stop moving ...")
-        if not self._cancellable_sleep(5):
-            self._abandon(op, acquisition_exposure_series)
-            return ACQUISITION_CANCELLED
+        # No fixed settle: `_await_stage` returned because the stage's `Moving` activity ended, and
+        # the activity ends only once the stage is within `close_enough` of the target (or on
+        # MVCMD_ERROR, caught above). The old 5 s sleep stood in for an arrival check that now
+        # exists, and was ~10 s of dead time on every FCU-v2 acquisition (#412).
         logger.info(f"stage now at {self.unit.required_stage.position} ('{preset.value}')")
         return None
 
@@ -605,7 +594,7 @@ class Acquirer:
                 return failure
 
         # FCU v2 solves twice: with the mirror parked at `Min`, then once more with it at SPEC,
-        # after it has arrived and settled. The hand-over to guiding follows only a solve taken
+        # after it has arrived. The hand-over to guiding follows only a solve taken
         # with the mirror at SPEC, and that solve alone is the reference.
         is_v2 = self.unit.fcu_version == FcuVersion.v2
         phase = SPEC_MIRROR_OUT if is_v2 else "spec"
@@ -657,7 +646,7 @@ class Acquirer:
             lines.append(f"camera disconnected imager={type(imager._backend)}, guider={type(guider._backend)}")
             imager.disconnect()
 
-        # The stage is already at SPEC and settled: both versions moved it there and waited
+        # The stage is already at SPEC: both versions moved it there and waited for arrival
         # before their last solve, so guiding starts with it there, by either hand-over path.
 
         if self.latest_acquisition.handover_automatically_to_guider:
