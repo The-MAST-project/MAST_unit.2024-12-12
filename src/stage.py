@@ -1324,6 +1324,7 @@ from pyximc import *
 
         preset_position = self.presets[preset]
         if self.close_enough(preset_position):
+            self._move_error = None  # already at the preset; clear any stale stop-short (#412)
             logger.info(f"{op}: not moving, {self.position=} is close enough to {preset_position=}")
             return CanonicalResponse_Ok
 
@@ -1376,6 +1377,9 @@ from pyximc import *
             # Ok, not None: this is the "already there" success, and returning None from a
             # route makes it HTTP 200 with a null body -- indistinguishable from a refusal
             # (#85, #47). It matters more now that every absolute move comes through here.
+            # We are at the target, so any earlier stop-short no longer holds: clear it, or a
+            # consumer's arrival check (#412) would read a stale failure after a no-op move.
+            self._move_error = None
             logger.info(f"{op}: not moving, {self.position=} is close enough to {position=}")
             return CanonicalResponse_Ok
 

@@ -361,7 +361,9 @@ class FocusOnStarRun(FocuserCalibrator):
                 state.star = star.to_dict()
 
                 state.phase = "slewing"
-                self._position_stage()
+                stage_failure = self._position_stage()
+                if stage_failure is not None:
+                    return self._fail_run(f"{op}: {stage_failure}")
                 if not self._goto(star.ra_deg / 15.0, star.dec_deg):
                     aborted = True
                     return self._abort(f"{op}: stopped during the slew")
@@ -513,11 +515,21 @@ class FocusOnStarRun(FocuserCalibrator):
         )
         return star
 
-    def _position_stage(self) -> None:
-        """Where the acquirer's spec phase puts the stage before it solves (acquirer.py)."""
+    def _position_stage(self) -> str | None:
+        """Where the acquirer's spec phase puts the stage before it solves (acquirer.py).
+
+        Returns why the stage is not positioned -- a refused move or a stop short of the preset
+        (#412) -- else None. Focusing with the mirror off its preset measures the wrong optics.
+        """
         preset = StagePresetPosition.Spec if self.unit.fcu_version == FcuVersion.v1 else StagePresetPosition.Sky
-        self.unit.required_stage.move_to_preset(preset)
+        response = self.unit.required_stage.move_to_preset(preset)
+        if response is not None and response.failed:
+            return f"stage move to '{preset.value}' refused: {response.errors}"
         self._wait_stage()
+        move_error = self.unit.required_stage.move_error
+        if move_error is not None:
+            return f"stage did not reach '{preset.value}': {move_error}"
+        return None
 
     def _acquire(self, star: FocusStar, ls: FocusOnStarSettings) -> bool:
         """Solve and correct as the spec phase does: the solve's reference pixel is the fibre."""

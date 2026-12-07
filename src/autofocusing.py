@@ -266,7 +266,14 @@ class Autofocuser:
         op = "do_start_autofocus"
         assert self.unit.unit_conf is not None
 
-        self.unit.required_stage.move_to_preset(StagePresetPosition.Sky)
+        stage_response = self.unit.required_stage.move_to_preset(StagePresetPosition.Sky)
+        if stage_response is not None and stage_response.failed:
+            logger.error(
+                f"{op}: stage move to '{StagePresetPosition.Sky.value}' refused: {stage_response.errors}; "
+                "aborting autofocus"
+            )
+            self._abandon_run()
+            return
 
         pw_status = self.unit.required_pw.status()
         if not pw_status.mount.is_tracking:  # type: ignore[union-attr]
@@ -317,6 +324,17 @@ class Autofocuser:
         logger.debug(f"{op}: Components (stage, mount, focuser) stopped moving ...")
         if not self.unit.is_active(UnitActivities.Autofocusing):
             logger.info("activity 'Autofocusing' was stopped")
+            return
+
+        # The stage settled, but "settled" is not "arrived". A stop short of the sky preset (#412)
+        # means the mirror is off the sky path; focusing there measures the wrong optics.
+        stage_move_error = self.unit.required_stage.move_error
+        if stage_move_error is not None:
+            logger.error(
+                f"{op}: stage did not reach '{StagePresetPosition.Sky.value}': {stage_move_error}; "
+                "aborting autofocus"
+            )
+            self._abandon_run()
             return
 
         # Where the run found the focuser. A run that does not solve puts it back here, so a

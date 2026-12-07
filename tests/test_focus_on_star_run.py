@@ -430,3 +430,39 @@ def test_an_unsolved_run_takes_no_sky_quality_frame(scripted, monkeypatch):
     session.unit.start_activity(UnitActivities.FocusingOnStar)
     session.do_focus_on_star(FocusOnStarParams(), folder=None)
     assert session.sky_quality is None
+
+
+# ---- _position_stage: the stage must actually reach its preset before we solve/focus (#412) ----
+
+
+def _position_stage_run(monkeypatch, *, move_response, move_error, fcu_version=FcuVersion.v2):
+    """A FocusOnStarRun whose only live parts are the stage stub and `_position_stage` itself."""
+    run = object.__new__(FocusOnStarRun)
+    stage = SimpleNamespace(move_to_preset=lambda _p: move_response, move_error=move_error)
+    run.unit = SimpleNamespace(fcu_version=fcu_version, required_stage=stage)
+    monkeypatch.setattr(FocusOnStarRun, "_wait_stage", lambda self: None)
+    return run
+
+
+def test_position_stage_is_ok_when_the_stage_arrives(monkeypatch):
+    from common.canonical import CanonicalResponse_Ok
+
+    run = _position_stage_run(monkeypatch, move_response=CanonicalResponse_Ok, move_error=None)
+    assert run._position_stage() is None
+
+
+def test_position_stage_reports_a_refused_move(monkeypatch):
+    from common.canonical import CanonicalResponse
+
+    run = _position_stage_run(monkeypatch, move_response=CanonicalResponse(errors=["out of range"]), move_error=None)
+    failure = run._position_stage()
+    assert failure is not None and "refused" in failure
+
+
+def test_position_stage_reports_a_stop_short(monkeypatch):
+    from common.canonical import CanonicalResponse_Ok
+
+    # The move was accepted and motion ended, but the stage stopped short (move_error set).
+    run = _position_stage_run(monkeypatch, move_response=CanonicalResponse_Ok, move_error="did not reach 'sky'")
+    failure = run._position_stage()
+    assert failure is not None and "did not reach 'sky'" in failure

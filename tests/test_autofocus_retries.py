@@ -116,6 +116,7 @@ class Mount:
 
 class Stage:
     is_moving = False
+    move_error = None  # set non-None to simulate a stop short of the preset (#412)
 
     def move_to_preset(self, preset) -> None:
         pass
