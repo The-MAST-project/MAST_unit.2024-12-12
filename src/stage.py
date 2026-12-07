@@ -1328,7 +1328,10 @@ from pyximc import *
             logger.info(f"{op}: not moving, {self.position=} is close enough to {preset_position=}")
             return CanonicalResponse_Ok
 
-        return self.move_absolute(preset_position)
+        response = self.move_absolute(preset_position)
+        if response.failed:  # name the preset a bare move_absolute error cannot (#312)
+            logger.warning(f"{op}: cannot move to preset '{preset.value}' ({preset_position}): {response.errors}")
+        return response
 
     def _validate_target(self, position: int) -> str | None:
         """None if `position` is within the soft travel range, else why it is rejected (#412)."""
@@ -1385,7 +1388,9 @@ from pyximc import *
 
         err = self._validate_target(position)
         if err is not None:
-            return CanonicalResponse(errors=[f"{op}: {err}"])
+            msg = f"{op}: {err}"
+            logger.warning(msg)  # a refused move used to be silent, surfacing only as a caller timeout (#312)
+            return CanonicalResponse(errors=[msg])
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse(errors=[f"{op}: homing in progress; a move now would cut it short"])
 

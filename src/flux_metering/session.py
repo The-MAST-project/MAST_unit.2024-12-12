@@ -219,6 +219,24 @@ class FluxMeteringSession:
         if self.unit.stage is None:
             return "no stage, so the folding mirror cannot be put in"
 
+        # The folding mirror must be able to reach SPEC. A SPEC preset outside the stage's travel,
+        # or a stage that did not home at startup, would otherwise surface only as a 120 s timeout
+        # mid-run (#312).
+        stage = self.unit.stage
+        if stage.homing_error is not None:
+            return f"the stage did not home at startup: {stage.homing_error}"
+        spec = stage.presets.get(StagePresetPosition.Spec)
+        if (
+            spec is not None
+            and stage.min_travel is not None
+            and stage.max_travel is not None
+            and not (stage.min_travel <= spec <= stage.max_travel)
+        ):
+            return (
+                f"the 'spec' preset ({spec}) is outside the stage travel "
+                f"[{stage.min_travel}, {stage.max_travel}]; the folding mirror cannot reach it"
+            )
+
         # Checked here rather than discovered mid-run: a run that starts with the ram disk
         # already near full has nowhere to put its first frames, and the mover cannot help
         # if what filled it was somebody else's stranded products.
@@ -1414,7 +1432,8 @@ class FluxMeteringSession:
         # were still queued on a volatile RAM disk.
         if not filer.flush(timeout=300.0):
             logger.error("products were still in flight when the run ended")
-        logger.info(f"flux metering ended: {terminal}, {len(self.steps)} steps")
+        reason = f" -- {self.state.last_error}" if terminal == "failed" and self.state.last_error else ""
+        logger.info(f"flux metering ended: {terminal}, {len(self.steps)} steps{reason}")
 
     def _write_result(self, result: dict[str, Any]) -> None:
         if self.state.folder is None:
