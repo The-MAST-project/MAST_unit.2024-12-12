@@ -26,6 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from common.models.statuses import ImagerRoi
 from flux_metering.flux_meter import SimulatedFluxMeter
 from flux_metering.session import FluxMeteringError, FluxMeteringParams, FluxMeteringSession
+from stage import StagePresetPosition
 
 
 def square_spiral(n: int):
@@ -124,6 +125,9 @@ class FakeStage:
         self.is_moving = False
         self.position = 150000
         self.move_error = None  # set non-None to simulate a stop short of the preset (#412)
+        self.homing_error = None  # set to simulate a stage that did not home at startup (#312)
+        self.min_travel, self.max_travel = 0, 343544
+        self.presets = {StagePresetPosition.Spec: 321297}  # inside travel; require_can_start checks it
 
     def at_preset(self, preset) -> bool:
         if not self._arrives:
@@ -713,6 +717,27 @@ def test_a_run_without_a_stage_is_refused(session):
 
     assert refusal is not None
     assert "folding mirror" in refusal
+
+
+def test_an_unhomed_stage_is_refused_up_front(session):
+    """A stage that did not home would otherwise surface only as a 120 s move timeout mid-run (#312)."""
+    s, unit, _mount, _meter = session()
+    unit.stage.homing_error = "timeout during homing"
+
+    refusal = s.require_can_start()
+
+    assert refusal is not None and "did not home" in refusal
+
+
+def test_a_spec_preset_outside_the_stage_travel_is_refused_up_front(session):
+    """mast03's SPEC preset (362889) sat outside its 0..343544 travel; the move was refused and the
+    run died on the 120 s timeout instead of saying so up front (#312)."""
+    s, unit, _mount, _meter = session()
+    unit.stage.presets = {StagePresetPosition.Spec: 999999}
+
+    refusal = s.require_can_start()
+
+    assert refusal is not None and "'spec' preset" in refusal and "outside the stage travel" in refusal
 
 
 def test_a_second_run_is_refused_while_one_is_in_progress(session):
