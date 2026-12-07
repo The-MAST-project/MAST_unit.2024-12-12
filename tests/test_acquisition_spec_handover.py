@@ -24,15 +24,19 @@ from common.config.rois import FcuVersion
 
 class _Stage:
     is_moving = False
+    move_error = None
 
-    def __init__(self, events, refuse=None):
-        self.events, self.refuse, self.position = events, refuse, 0
+    def __init__(self, events, refuse=None, stop_short=None):
+        self.events, self.refuse, self.stop_short, self.position = events, refuse, stop_short, 0
 
     def move_to_preset(self, preset):
         self.events.append(f"stage->{preset.value}")
         if self.refuse == preset.value:
             return CanonicalResponse(errors=["out of range"])
         self.position = {"min": 100, "spec": 321297, "sky": 190000}[preset.value]
+        # A successful command clears any prior error; a stop-short leaves the mirror off target
+        # with move_error set once motion ends -- exactly as the driver's ontimer does (#412).
+        self.move_error = f"did not reach {preset.value}" if self.stop_short == preset.value else None
         return CanonicalResponse(value="ok")
 
 
@@ -79,9 +83,9 @@ class _Imager:
         self.events.append("end-series")
 
 
-def _acquire(fcu_version, monkeypatch, results=None, refuse=None, skip_sky=False):
+def _acquire(fcu_version, monkeypatch, results=None, refuse=None, skip_sky=False, stop_short=None):
     unit = _Unit(fcu_version)
-    unit.stage = unit.required_stage = _Stage(unit.events, refuse)
+    unit.stage = unit.required_stage = _Stage(unit.events, refuse, stop_short)
     unit.solver = unit.required_solver = _Solver(unit.events, unit.stage, results or {})
     unit.guider = unit.required_guider = _Guider()
     unit.imager = unit.required_imager = _Imager(unit.events)
@@ -168,6 +172,20 @@ def test_a_refused_stage_move_fails_the_acquisition_instead_of_solving_in_the_wr
     assert unit.activities == set()
     solved = [e for e in unit.events if e.startswith("solve:")]
     assert solved == ([] if refused == "min" else [f"solve:{SPEC_MIRROR_OUT}"])
+
+
+@pytest.mark.parametrize("stuck", ["min", "spec"])
+def test_a_stage_that_stops_short_fails_the_acquisition_instead_of_solving_in_the_wrong_place(stuck, monkeypatch):
+    """The move is accepted and motion ends, but the mirror is off target (`move_error` set, #412).
+    Without the arrival check the solve would run wherever the stage happened to stop."""
+    unit, failure = _acquire(FcuVersion.v2, monkeypatch, stop_short=stuck)
+
+    assert failure is not None
+    assert f"stage did not reach '{stuck}'" in failure
+    assert ACQUISITION_CANCELLED not in failure
+    assert unit.activities == set()
+    solved = [e for e in unit.events if e.startswith("solve:")]
+    assert solved == ([] if stuck == "min" else [f"solve:{SPEC_MIRROR_OUT}"])
 
 
 def test_v1_keeps_its_single_spec_phase(monkeypatch):
