@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -57,7 +58,9 @@ if sys.platform == "win32":  # not platform.system(): only this narrows for type
 from pyximc import (  # noqa: E402
     POINTER,
     BorderFlags,
+    EngineFlags,
     EnumerateFlags,  # type: ignore[name]
+    FeedbackType,
     MvcmdStatus,
     Result,  # type: ignore[name]
     StateFlags,
@@ -68,6 +71,9 @@ from pyximc import (  # noqa: E402
     chart_data_t,
     device_information_t,
     edges_settings_t,
+    engine_settings_t,
+    feedback_settings_t,
+    home_settings_t,
     secure_settings_t,
     serial_number_t,
     status_t,
@@ -155,8 +161,9 @@ if ximclib is not None:
 class StagePresetPosition(Enum):
     """Preset stage positions: `sky`, `spec`, `min`, `mid`, `max`.
 
-    `min` is the lowest position the stage is parked at, not the end of travel: it is kept
-    `MIN_PRESET_CLEARANCE` steps clear of the lower border (see `Stage.presets`).
+    `min` is the park position that **retracts the fold mirror fully out of the frame** (clear of
+    the optical path). It is the lowest position the stage is parked at, not the end of travel: it
+    is kept clear of the lower border (see `Stage.presets`).
     """
 
     Sky = "sky"
@@ -180,6 +187,51 @@ STARTUP_PRESET = StagePresetPosition.Sky
 #: SPEC end of travel homing outlasts a minute: on mast03 on 2026-10-12 it was still running
 #: at 60 s with about a fifth of the travel left, so this must cover a full-travel homing.
 HOMING_TIMEOUT_SECONDS = 150.0
+
+
+@dataclass(frozen=True)
+class FcuDefaults:
+    """Per-FCU-version stage constants (see docs/stage_limits_and_backlash_design.md, Option B).
+
+    The driver's **inner** soft limits (`travel_min`/`travel_max`) sit *inside* the controller's
+    **outer** encoder soft-borders (`left_border`/`right_border`), so the driver never trips its
+    own border; a non-driver client (XILab) or a driver bug is caught at the border, above the
+    physical limit switch.
+    """
+
+    # inner driver soft limits (command units == encoder counts):
+    travel_min: int
+    travel_max: int
+    park_position: int        # the 'min' preset: retracts the fold mirror fully out of the frame
+    backlash_full: int        # antiplay overshoot cap
+    backlash_low_frac: float  # below the cap, overshoot is this fraction of the target
+    # tier-A, reconciled into the controller EEPROM (write only if different):
+    home_standoff: int        # HomeDelta; the switch sits at -home_standoff after home+zero
+    antiplay_enabled: bool    # ENGINE_ANTIPLAY -- the driver owns antiplay, so False
+    feedback_type: int        # FeedbackType.FEEDBACK_ENCODER
+    # outer controller encoder-borders -- set in operation, toggled off around home, cleared on
+    # shutdown (RAM only, not EEPROM-saved: a power-cycle reloads the factory value):
+    left_border: int
+    right_border: int
+
+
+#: FCU-version -> stage constants. `stage.model` resolves the version (`Stage.__init__`), and an
+#: FCU version missing here makes the stage non-operational (we never guess limits). v2 is the
+#: production fleet (8MT173-20DCE2); v1 (8MT167-25LS-MEn1, `mastw`) is TBD on that hardware.
+_FCU_DEFAULTS: dict[FcuVersion, FcuDefaults] = {
+    FcuVersion.v2: FcuDefaults(
+        travel_min=1000,
+        travel_max=334_000,
+        park_position=1100,
+        backlash_full=3300,
+        backlash_low_frac=0.30,
+        home_standoff=2000,
+        antiplay_enabled=False,
+        feedback_type=FeedbackType.FEEDBACK_ENCODER,
+        left_border=0,
+        right_border=334_911,
+    ),
+}
 
 #: The controller's power stage, by `status_t.PWRSts` (pyximc's `PowerState`; literal for the
 #: same reason as `CONTROLLER_ERROR_FLAGS`).
@@ -381,6 +433,10 @@ class Stage(Component, SwitchedOutlet):
                 logger.warning(f"{op}: unsupported stage model in config: '{self.conf.model}'")
                 raise Exception(f"{op}: unsupported stage model '{self.conf.model}'")
 
+        if self.fcu_version not in _FCU_DEFAULTS:
+            raise Exception(f"{op}: no stage defaults for {self.fcu_version} (model '{self.conf.model}')")
+        self._defaults = _FCU_DEFAULTS[self.fcu_version]
+
         serial_number = serial_number_t()
         result = self._call("get_serial_number", byref(serial_number))
         if result == Result.Ok:
@@ -404,24 +460,20 @@ class Stage(Component, SwitchedOutlet):
                 f"{x_device_information.Major!r}.{x_device_information.Minor!r}" + f".{x_device_information.Release!r}"
             )
 
+        # The driver's soft limits are our own per-FCU-version constants (inner), NOT the
+        # controller's stored borders. The controller's encoder soft-borders (outer backstop) are
+        # set by the home path (`_set_encoder_border`), not read here. We still read the edges once
+        # for the log line.
+        self.min_travel = self._defaults.travel_min
+        self.max_travel = self._defaults.travel_max
         x_edges_settings = edges_settings_t()
-        result = self._call("get_edges_settings", byref(x_edges_settings))
-        if result == Result.Ok:
-            if x_edges_settings.BorderFlags & BorderFlags.BORDER_IS_ENCODER:
-                self.min_travel = x_edges_settings.LeftBorder
-                self.max_travel = x_edges_settings.RightBorder
-                self.border_by = "encoder values"
-            else:
-                self.border_by = "limit switches"
-                match self.fcu_version:
-                    case FcuVersion.v1:
-                        self.min_travel = 0
-                        self.max_travel = 195000
-                    case FcuVersion.v2:
-                        self.min_travel = 0
-                        self.max_travel = 343544
+        if self._call("get_edges_settings", byref(x_edges_settings)) == Result.Ok:
+            self.border_by = (
+                "encoder values" if (x_edges_settings.BorderFlags & BorderFlags.BORDER_IS_ENCODER) else "limit switches"
+            )
         else:
-            raise Exception(f"{op}: cannot get edges settings ({result=})")
+            self.border_by = "unknown"
+            logger.warning(f"{op}: cannot get edges settings")
 
         self.secure_settings: secure_settings_t = secure_settings_t()
         result = self._call("get_secure_settings", byref(self.secure_settings))
@@ -462,6 +514,7 @@ class Stage(Component, SwitchedOutlet):
 
         logger.info(f"detected: {device_info}")
 
+        self._reconcile_controller()
         self.home()
         self._initialized = True
 
@@ -528,6 +581,89 @@ class Stage(Component, SwitchedOutlet):
                 " -- left by an earlier session or by open_device; power-cycle the stage to clear it"
             )
 
+    def _reconcile_controller(self) -> None:
+        """Reconcile the tier-A *scalar* config into the controller, EEPROM-saving **once** and
+        only if something differed (write endurance). Scalars: antiplay OFF, feedback ENCODER,
+        `HomeDelta` = `home_standoff`.
+
+        The encoder soft-borders (the Option-B outer backstop) are **not** reconciled here -- they
+        are managed by the home path (`home` clears `IS_ENCODER` before `command_home`;
+        `_advance_homing` sets it after `command_zero`; `shutdown` clears it), because an active
+        encoder border blocks homing and because `command_zero` re-frames the counters each home.
+        They are RAM-only (never EEPROM-saved). See the design note.
+        """
+        op = function_name()
+        d = self._defaults
+        changed: list[str] = []
+        with self.stage_lock:
+            eng = engine_settings_t()
+            if self._call("get_engine_settings", byref(eng)) == Result.Ok:
+                has = bool(eng.EngineFlags & EngineFlags.ENGINE_ANTIPLAY)
+                if has != d.antiplay_enabled:
+                    if d.antiplay_enabled:
+                        eng.EngineFlags |= EngineFlags.ENGINE_ANTIPLAY
+                    else:
+                        eng.EngineFlags &= ~EngineFlags.ENGINE_ANTIPLAY
+                    self._call("set_engine_settings", byref(eng))
+                    changed.append(f"ENGINE_ANTIPLAY {has}->{d.antiplay_enabled}")
+
+            fb = feedback_settings_t()
+            if self._call("get_feedback_settings", byref(fb)) == Result.Ok and int(fb.FeedbackType) != d.feedback_type:
+                old = int(fb.FeedbackType)
+                fb.FeedbackType = d.feedback_type
+                self._call("set_feedback_settings", byref(fb))
+                changed.append(f"FeedbackType {old}->{d.feedback_type}")
+
+            hm = home_settings_t()
+            if self._call("get_home_settings", byref(hm)) == Result.Ok and int(hm.HomeDelta) != d.home_standoff:
+                old = int(hm.HomeDelta)
+                hm.HomeDelta = d.home_standoff
+                self._call("set_home_settings", byref(hm))
+                changed.append(f"HomeDelta {old}->{d.home_standoff}")
+
+            if not changed:
+                logger.debug(f"{op}: controller already matches tier-A config; no EEPROM write")
+                return
+            # One EEPROM write for the whole reconciliation (endurance). A failure is fatal to
+            # coming up operational: we would otherwise run on a half-applied config.
+            result = self._call("command_save_settings")
+        if changed and result != Result.Ok:
+            self._currently_operational = False
+            self._why_not_currently_operational = [f"{op}: command_save_settings failed ({RESULT_MAP.get(result, result)})"]
+            logger.error(f"{op}: reconciled {changed} but command_save_settings failed ({RESULT_MAP.get(result, result)})")
+            return
+        logger.info(f"{op}: reconciled and saved to EEPROM: {', '.join(changed)}")
+
+    def _set_encoder_border(self, enabled: bool) -> bool:
+        """Enable (operation) or disable (around home / on shutdown) the controller's encoder
+        soft-borders. Best-effort, **RAM only** (no `command_save_settings`). When enabling,
+        (re)writes `LeftBorder`/`RightBorder` in the current (post-home) frame; `BORDER_STOP_*`
+        and the sibling fields are preserved (read-modify-write). An active encoder border blocks
+        homing, so `home` disables it first and `_advance_homing` re-enables it after `command_zero`.
+        """
+        op = function_name()
+        d = self._defaults
+        with self.stage_lock:
+            edg = edges_settings_t()
+            if self._call("get_edges_settings", byref(edg)) != Result.Ok:
+                logger.warning(f"{op}: cannot read edges settings; encoder-border left unchanged")
+                return False
+            if enabled:
+                edg.BorderFlags |= BorderFlags.BORDER_IS_ENCODER
+                edg.LeftBorder = d.left_border
+                edg.RightBorder = d.right_border
+            else:
+                edg.BorderFlags &= ~BorderFlags.BORDER_IS_ENCODER
+            result = self._call("set_edges_settings", byref(edg))
+        if result != Result.Ok:
+            logger.warning(f"{op}: set_edges_settings(enabled={enabled}) failed ({RESULT_MAP.get(result, result)})")
+            return False
+        logger.info(
+            f"{op}: encoder-border {'ENABLED' if enabled else 'disabled'}"
+            + (f" (LeftBorder={d.left_border}, RightBorder={d.right_border})" if enabled else "")
+        )
+        return True
+
     def home(self) -> CanonicalResponse:
         """Start homing and return at once. `Homing` ends when the stage is home and zeroed, or homing failed.
 
@@ -544,6 +680,9 @@ class Stage(Component, SwitchedOutlet):
         op = function_name()
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse_Ok
+        # An active encoder border blocks homing (the descent halts at the border with a false
+        # IS_HOMED), so disable it before homing; `_advance_homing` re-enables it after the zero.
+        self._set_encoder_border(False)
         with self.stage_lock:
             result = self._call("command_home")
             if result != Result.Ok:
@@ -576,6 +715,10 @@ class Stage(Component, SwitchedOutlet):
                 return
             with self.stage_lock:
                 result = self._call("command_zero")
+            if result == Result.Ok:
+                # Re-establish the controller's encoder soft-border backstop in the fresh
+                # post-zero frame (home = 0, switch = -home_standoff). Best-effort, RAM only.
+                self._set_encoder_border(True)
             self._end_homing(None if result == Result.Ok else f"command_zero returned {RESULT_MAP.get(result, result)}")
         elif time.monotonic() - started > HOMING_TIMEOUT_SECONDS:
             # Stopped, not abandoned: an abandoned homing would still zero the stage when it
@@ -738,6 +881,11 @@ from pyximc import *
         """
         Shutdown routine for the **MAST** stage.  Makes it ``idle``
         """
+        # Best-effort courtesy: leave the controller without the encoder-border so a later XILab
+        # session can home. Not reached on a hard kill (e.g. VS Code's red-square stop); the next
+        # startup's reconcile + home re-establishes it.
+        if self.connected:
+            self._set_encoder_border(False)
         self.disconnect()
         self._was_shut_down = True
         # The machine's power_down_on_shutdown (opmode-design 4a); off by default.
