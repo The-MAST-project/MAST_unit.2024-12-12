@@ -347,7 +347,39 @@ Each phase is independently useful and independently testable.
    the park region.
 6. **Encoder-border enforcement** — RESOLVED: clear **only** `BORDER_IS_ENCODER` (tier A); leave
    `BORDER_STOP_LEFT` / `BORDER_STOP_RIGHT` as found. The driver then uses its per-model travel
-   limits (`src/stage.py:407` else-branch), not the controller's stored borders.
+   limits (`src/stage.py:416` else-branch), not the controller's stored borders. **Measured on
+   mast00 (§12):** encoder-borders *are* enforced (a toward-move truncates at the border with
+   `MVCMD_ERROR` + a virtual edge, both L and R) **but an active encoder border blocks homing**
+   (the descent halts at the border and sets a false `IS_HOMED`). So `IS_ENCODER` must stay clear
+   for homing to work — which settles the "constrain non-driver clients (XILab) via encoder-borders"
+   idea: **rejected**, because it breaks homing; software validation in the driver is the path. (If
+   ever revisited, encoder-borders would have to be a driver-owned backstop toggled off around
+   every home.)
 7. **Auto-release on switch-hit** — RESOLVED: **dropped**. A stop-short is reported as a failure
    (#412 arrival check, §7) and handled by the existing move-error path; the driver does not
    auto-home off a tripped switch.
+
+## 12. Hardware validation (mast00, 2026-12-07)
+
+Measured on a live production FCU-v2 controller (`8MT173-20DCE2`, COM11), read-only plus bounded
+moves in [+10000, +50000]; every setting restored, **no EEPROM save**:
+
+1. **Homing & frame.** The stage homes cleanly in ~5.5 s; after `command_home` → `command_zero`,
+   home = 0 and the lower switch sits at ≈ **−2000** (standoff ≈ 2004). Confirms §4.
+2. **Switch active band is wide** — the lower switch stayed active from ≈ −2016 up to below −872,
+   so a standoff must be ≳ ~1150 to clear it. **2004 clears it; 100 would not** — confirms pinning
+   `home_standoff` at ~2000 rather than shrinking it (§4, Decision 3).
+3. **Antiplay OFF ⇒ from-above moves land exactly.** Downward moves to 30000 and 10000 reached
+   target with **zero dip below** (no controller overshoot) — the Tier-A antiplay-off precondition
+   for driver-side backlash (§6).
+4. **Encoder-borders are enforced** — with `IS_ENCODER` + `STOP`, a toward-move **truncates at the
+   border** (left: stopped ~19996 for a move to 10000; right: ~40002 for a move to 50000), each with
+   a latched `MVCMD_ERROR` and the matching virtual edge; recovery = `command_stop` then a move
+   **away**. Symmetric L/R.
+5. **An active encoder border blocks homing** — with `LeftBorder=20000` set, `command_home` halted
+   at the border (~19999, `MVCMD_ERROR`) and never reached the physical switch, yet reported
+   `IS_HOMED=True` (a false home). Removing the border let a clean re-home reach the switch and zero.
+   (This is the basis for the Decision 6 rejection of encoder-border enforcement.)
+
+Still unmeasured: the **real upper ender** position (we did not creep to the top switch), so
+`travel_max = 334,900` remains the live right-border figure, hardware-to-confirm.
