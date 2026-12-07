@@ -202,13 +202,13 @@ class FcuDefaults:
     # inner driver soft limits (command units == encoder counts):
     travel_min: int
     travel_max: int
-    park_position: int        # the 'min' preset: retracts the fold mirror fully out of the frame
-    backlash_full: int        # antiplay overshoot cap
+    park_position: int  # the 'min' preset: retracts the fold mirror fully out of the frame
+    backlash_full: int  # antiplay overshoot cap
     backlash_low_frac: float  # below the cap, overshoot is this fraction of the target
     # tier-A, reconciled into the controller EEPROM (write only if different):
-    home_standoff: int        # HomeDelta; the switch sits at -home_standoff after home+zero
-    antiplay_enabled: bool    # ENGINE_ANTIPLAY -- the driver owns antiplay, so False
-    feedback_type: int        # FeedbackType.FEEDBACK_ENCODER
+    home_standoff: int  # HomeDelta; the switch sits at -home_standoff after home+zero
+    antiplay_enabled: bool  # ENGINE_ANTIPLAY -- the driver owns antiplay, so False
+    feedback_type: int  # FeedbackType.FEEDBACK_ENCODER
     # outer controller encoder-borders -- set in operation, toggled off around home, cleared on
     # shutdown (RAM only, not EEPROM-saved: a power-cycle reloads the factory value):
     left_border: int
@@ -360,10 +360,10 @@ class Stage(Component, SwitchedOutlet):
         self.target: int | None = None
         self.min_travel: int | None = None
         self.max_travel: int | None = None
-        self._move_plan: list[int] = []        # remaining command_move legs after the current one (Phase 3)
-        self._leg_target: int | None = None    # the leg currently commanded (self.target stays the final dest)
-        self._move_error: str | None = None    # why the last move failed, surfaced via why_not_operational (#412)
-        self._move_nudges: int = 0             # bounded re-nudge count for a stationary-but-off-target leg
+        self._move_plan: list[int] = []  # remaining command_move legs after the current one (Phase 3)
+        self._leg_target: int | None = None  # the leg currently commanded (self.target stays the final dest)
+        self._move_error: str | None = None  # why the last move failed, surfaced via why_not_operational (#412)
+        self._move_nudges: int = 0  # bounded re-nudge count for a stationary-but-off-target leg
 
         self.info = {}
         self._was_shut_down = False

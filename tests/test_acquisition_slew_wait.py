@@ -54,6 +54,7 @@ class _Clock:
 
 class _Stage:
     is_moving = False
+    move_error = None
     position = 0
 
     def __init__(self, events, clock, travel_seconds):

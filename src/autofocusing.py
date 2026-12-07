@@ -269,8 +269,7 @@ class Autofocuser:
         stage_response = self.unit.required_stage.move_to_preset(StagePresetPosition.Sky)
         if stage_response is not None and stage_response.failed:
             logger.error(
-                f"{op}: stage move to '{StagePresetPosition.Sky.value}' refused: {stage_response.errors}; "
-                "aborting autofocus"
+                f"{op}: stage move to '{StagePresetPosition.Sky.value}' refused: {stage_response.errors}; aborting autofocus"
             )
             self._abandon_run()
             return
@@ -331,8 +330,7 @@ class Autofocuser:
         stage_move_error = self.unit.required_stage.move_error
         if stage_move_error is not None:
             logger.error(
-                f"{op}: stage did not reach '{StagePresetPosition.Sky.value}': {stage_move_error}; "
-                "aborting autofocus"
+                f"{op}: stage did not reach '{StagePresetPosition.Sky.value}': {stage_move_error}; aborting autofocus"
             )
             self._abandon_run()
             return
