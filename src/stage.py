@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from collections import deque
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar
@@ -23,7 +24,7 @@ from common.endpoints import Completion, Tier, add_api_route, endpoint, register
 from common.interfaces.components import Component
 from common.mast_logging import get_logger
 from common.models.statuses import StageDrive, StageStatus
-from common.utils import RepeatTimer, Timeout, boxed_log, function_name, time_stamp
+from common.utils import RepeatTimer, Timeout, function_name, time_stamp
 from stage_port import release_xilab
 
 if TYPE_CHECKING:
@@ -57,7 +58,9 @@ if sys.platform == "win32":  # not platform.system(): only this narrows for type
 from pyximc import (  # noqa: E402
     POINTER,
     BorderFlags,
+    EngineFlags,
     EnumerateFlags,  # type: ignore[name]
+    FeedbackType,
     MvcmdStatus,
     Result,  # type: ignore[name]
     StateFlags,
@@ -68,6 +71,9 @@ from pyximc import (  # noqa: E402
     chart_data_t,
     device_information_t,
     edges_settings_t,
+    engine_settings_t,
+    feedback_settings_t,
+    home_settings_t,
     secure_settings_t,
     serial_number_t,
     status_t,
@@ -155,8 +161,9 @@ if ximclib is not None:
 class StagePresetPosition(Enum):
     """Preset stage positions: `sky`, `spec`, `min`, `mid`, `max`.
 
-    `min` is the lowest position the stage is parked at, not the end of travel: it is kept
-    `MIN_PRESET_CLEARANCE` steps clear of the lower border (see `Stage.presets`).
+    `min` is the park position that **retracts the fold mirror fully out of the frame** (clear of
+    the optical path). It is the lowest position the stage is parked at, not the end of travel: it
+    is kept clear of the lower border (see `Stage.presets`).
     """
 
     Sky = "sky"
@@ -166,10 +173,10 @@ class StagePresetPosition(Enum):
     Max = "max"
 
 
-#: How far from the end of travel the `Min` preset stays. On limit-switch borders `min_travel` is 0,
-#: which is the switch itself; parking the mirror exactly there leans on it. `Min` is therefore
-#: `max(min_travel, MIN_PRESET_CLEARANCE)`. `Middle` is still computed from the real `min_travel`.
-MIN_PRESET_CLEARANCE = 100
+#: How many times `ontimer` re-nudges a move that stopped short of its target (stationary but not
+#: `close_enough`) before declaring the move failed (#412). A real stop-short is then loud, not an
+#: endless re-issue.
+MAX_MOVE_NUDGES = 2
 
 #: Where the stage is sent on startup. Deliberately not an enum member: as an alias of `Sky`
 #: it published a duplicate "sky" in the OpenAPI enum, and it is a policy choice rather than
@@ -180,6 +187,51 @@ STARTUP_PRESET = StagePresetPosition.Sky
 #: SPEC end of travel homing outlasts a minute: on mast03 on 2026-10-12 it was still running
 #: at 60 s with about a fifth of the travel left, so this must cover a full-travel homing.
 HOMING_TIMEOUT_SECONDS = 150.0
+
+
+@dataclass(frozen=True)
+class FcuDefaults:
+    """Per-FCU-version stage constants (see docs/stage_limits_and_backlash_design.md, Option B).
+
+    The driver's **inner** soft limits (`travel_min`/`travel_max`) sit *inside* the controller's
+    **outer** encoder soft-borders (`left_border`/`right_border`), so the driver never trips its
+    own border; a non-driver client (XILab) or a driver bug is caught at the border, above the
+    physical limit switch.
+    """
+
+    # inner driver soft limits (command units == encoder counts):
+    travel_min: int
+    travel_max: int
+    park_position: int  # the 'min' preset: retracts the fold mirror fully out of the frame
+    backlash_full: int  # antiplay overshoot cap
+    backlash_low_frac: float  # below the cap, overshoot is this fraction of the target
+    # tier-A, reconciled into the controller EEPROM (write only if different):
+    home_standoff: int  # HomeDelta; the switch sits at -home_standoff after home+zero
+    antiplay_enabled: bool  # ENGINE_ANTIPLAY -- the driver owns antiplay, so False
+    feedback_type: int  # FeedbackType.FEEDBACK_ENCODER
+    # outer controller encoder-borders -- set in operation, toggled off around home, cleared on
+    # shutdown (RAM only, not EEPROM-saved: a power-cycle reloads the factory value):
+    left_border: int
+    right_border: int
+
+
+#: FCU-version -> stage constants. `stage.model` resolves the version (`Stage.__init__`), and an
+#: FCU version missing here makes the stage non-operational (we never guess limits). v2 is the
+#: production fleet (8MT173-20DCE2); v1 (8MT167-25LS-MEn1, `mastw`) is TBD on that hardware.
+_FCU_DEFAULTS: dict[FcuVersion, FcuDefaults] = {
+    FcuVersion.v2: FcuDefaults(
+        travel_min=1000,
+        travel_max=334_000,
+        park_position=1100,
+        backlash_full=3300,
+        backlash_low_frac=0.30,
+        home_standoff=2000,
+        antiplay_enabled=False,
+        feedback_type=FeedbackType.FEEDBACK_ENCODER,
+        left_border=0,
+        right_border=334_911,
+    ),
+}
 
 #: The controller's power stage, by `status_t.PWRSts` (pyximc's `PowerState`; literal for the
 #: same reason as `CONTROLLER_ERROR_FLAGS`).
@@ -271,7 +323,10 @@ class Stage(Component, SwitchedOutlet):
             StagePresetPosition.Spec: self.conf.presets.spec,
         }
         if self.min_travel is not None and self.max_travel is not None:
-            presets[StagePresetPosition.Min] = max(self.min_travel, MIN_PRESET_CLEARANCE)
+            # `Min` is the park position (mirror fully out of the frame), a per-FCU-version
+            # constant inside [travel_min, travel_max]; it is reachable from above (the backlash
+            # pre-position clamps to travel_min). `Middle`/`Max` stay travel-derived.
+            presets[StagePresetPosition.Min] = self._defaults.park_position
             presets[StagePresetPosition.Max] = self.max_travel
             presets[StagePresetPosition.Middle] = int((self.max_travel - self.min_travel) / 2)
         return presets
@@ -305,6 +360,10 @@ class Stage(Component, SwitchedOutlet):
         self.target: int | None = None
         self.min_travel: int | None = None
         self.max_travel: int | None = None
+        self._move_plan: list[int] = []  # remaining command_move legs after the current one (Phase 3)
+        self._leg_target: int | None = None  # the leg currently commanded (self.target stays the final dest)
+        self._move_error: str | None = None  # why the last move failed, surfaced via why_not_operational (#412)
+        self._move_nudges: int = 0  # bounded re-nudge count for a stationary-but-off-target leg
 
         self.info = {}
         self._was_shut_down = False
@@ -381,6 +440,10 @@ class Stage(Component, SwitchedOutlet):
                 logger.warning(f"{op}: unsupported stage model in config: '{self.conf.model}'")
                 raise Exception(f"{op}: unsupported stage model '{self.conf.model}'")
 
+        if self.fcu_version not in _FCU_DEFAULTS:
+            raise Exception(f"{op}: no stage defaults for {self.fcu_version} (model '{self.conf.model}')")
+        self._defaults = _FCU_DEFAULTS[self.fcu_version]
+
         serial_number = serial_number_t()
         result = self._call("get_serial_number", byref(serial_number))
         if result == Result.Ok:
@@ -404,24 +467,20 @@ class Stage(Component, SwitchedOutlet):
                 f"{x_device_information.Major!r}.{x_device_information.Minor!r}" + f".{x_device_information.Release!r}"
             )
 
+        # The driver's soft limits are our own per-FCU-version constants (inner), NOT the
+        # controller's stored borders. The controller's encoder soft-borders (outer backstop) are
+        # set by the home path (`_set_encoder_border`), not read here. We still read the edges once
+        # for the log line.
+        self.min_travel = self._defaults.travel_min
+        self.max_travel = self._defaults.travel_max
         x_edges_settings = edges_settings_t()
-        result = self._call("get_edges_settings", byref(x_edges_settings))
-        if result == Result.Ok:
-            if x_edges_settings.BorderFlags & BorderFlags.BORDER_IS_ENCODER:
-                self.min_travel = x_edges_settings.LeftBorder
-                self.max_travel = x_edges_settings.RightBorder
-                self.border_by = "encoder values"
-            else:
-                self.border_by = "limit switches"
-                match self.fcu_version:
-                    case FcuVersion.v1:
-                        self.min_travel = 0
-                        self.max_travel = 195000
-                    case FcuVersion.v2:
-                        self.min_travel = 0
-                        self.max_travel = 343544
+        if self._call("get_edges_settings", byref(x_edges_settings)) == Result.Ok:
+            self.border_by = (
+                "encoder values" if (x_edges_settings.BorderFlags & BorderFlags.BORDER_IS_ENCODER) else "limit switches"
+            )
         else:
-            raise Exception(f"{op}: cannot get edges settings ({result=})")
+            self.border_by = "unknown"
+            logger.warning(f"{op}: cannot get edges settings")
 
         self.secure_settings: secure_settings_t = secure_settings_t()
         result = self._call("get_secure_settings", byref(self.secure_settings))
@@ -462,6 +521,7 @@ class Stage(Component, SwitchedOutlet):
 
         logger.info(f"detected: {device_info}")
 
+        self._reconcile_controller()
         self.home()
         self._initialized = True
 
@@ -528,6 +588,89 @@ class Stage(Component, SwitchedOutlet):
                 " -- left by an earlier session or by open_device; power-cycle the stage to clear it"
             )
 
+    def _reconcile_controller(self) -> None:
+        """Reconcile the tier-A *scalar* config into the controller, EEPROM-saving **once** and
+        only if something differed (write endurance). Scalars: antiplay OFF, feedback ENCODER,
+        `HomeDelta` = `home_standoff`.
+
+        The encoder soft-borders (the Option-B outer backstop) are **not** reconciled here -- they
+        are managed by the home path (`home` clears `IS_ENCODER` before `command_home`;
+        `_advance_homing` sets it after `command_zero`; `shutdown` clears it), because an active
+        encoder border blocks homing and because `command_zero` re-frames the counters each home.
+        They are RAM-only (never EEPROM-saved). See the design note.
+        """
+        op = function_name()
+        d = self._defaults
+        changed: list[str] = []
+        with self.stage_lock:
+            eng = engine_settings_t()
+            if self._call("get_engine_settings", byref(eng)) == Result.Ok:
+                has = bool(eng.EngineFlags & EngineFlags.ENGINE_ANTIPLAY)
+                if has != d.antiplay_enabled:
+                    if d.antiplay_enabled:
+                        eng.EngineFlags |= EngineFlags.ENGINE_ANTIPLAY
+                    else:
+                        eng.EngineFlags &= ~EngineFlags.ENGINE_ANTIPLAY
+                    self._call("set_engine_settings", byref(eng))
+                    changed.append(f"ENGINE_ANTIPLAY {has}->{d.antiplay_enabled}")
+
+            fb = feedback_settings_t()
+            if self._call("get_feedback_settings", byref(fb)) == Result.Ok and int(fb.FeedbackType) != d.feedback_type:
+                old = int(fb.FeedbackType)
+                fb.FeedbackType = d.feedback_type
+                self._call("set_feedback_settings", byref(fb))
+                changed.append(f"FeedbackType {old}->{d.feedback_type}")
+
+            hm = home_settings_t()
+            if self._call("get_home_settings", byref(hm)) == Result.Ok and int(hm.HomeDelta) != d.home_standoff:
+                old = int(hm.HomeDelta)
+                hm.HomeDelta = d.home_standoff
+                self._call("set_home_settings", byref(hm))
+                changed.append(f"HomeDelta {old}->{d.home_standoff}")
+
+            if not changed:
+                logger.debug(f"{op}: controller already matches tier-A config; no EEPROM write")
+                return
+            # One EEPROM write for the whole reconciliation (endurance). A failure is fatal to
+            # coming up operational: we would otherwise run on a half-applied config.
+            result = self._call("command_save_settings")
+        if changed and result != Result.Ok:
+            self._currently_operational = False
+            self._why_not_currently_operational = [f"{op}: command_save_settings failed ({RESULT_MAP.get(result, result)})"]
+            logger.error(f"{op}: reconciled {changed} but command_save_settings failed ({RESULT_MAP.get(result, result)})")
+            return
+        logger.info(f"{op}: reconciled and saved to EEPROM: {', '.join(changed)}")
+
+    def _set_encoder_border(self, enabled: bool) -> bool:
+        """Enable (operation) or disable (around home / on shutdown) the controller's encoder
+        soft-borders. Best-effort, **RAM only** (no `command_save_settings`). When enabling,
+        (re)writes `LeftBorder`/`RightBorder` in the current (post-home) frame; `BORDER_STOP_*`
+        and the sibling fields are preserved (read-modify-write). An active encoder border blocks
+        homing, so `home` disables it first and `_advance_homing` re-enables it after `command_zero`.
+        """
+        op = function_name()
+        d = self._defaults
+        with self.stage_lock:
+            edg = edges_settings_t()
+            if self._call("get_edges_settings", byref(edg)) != Result.Ok:
+                logger.warning(f"{op}: cannot read edges settings; encoder-border left unchanged")
+                return False
+            if enabled:
+                edg.BorderFlags |= BorderFlags.BORDER_IS_ENCODER
+                edg.LeftBorder = d.left_border
+                edg.RightBorder = d.right_border
+            else:
+                edg.BorderFlags &= ~BorderFlags.BORDER_IS_ENCODER
+            result = self._call("set_edges_settings", byref(edg))
+        if result != Result.Ok:
+            logger.warning(f"{op}: set_edges_settings(enabled={enabled}) failed ({RESULT_MAP.get(result, result)})")
+            return False
+        logger.info(
+            f"{op}: encoder-border {'ENABLED' if enabled else 'disabled'}"
+            + (f" (LeftBorder={d.left_border}, RightBorder={d.right_border})" if enabled else "")
+        )
+        return True
+
     def home(self) -> CanonicalResponse:
         """Start homing and return at once. `Homing` ends when the stage is home and zeroed, or homing failed.
 
@@ -544,6 +687,9 @@ class Stage(Component, SwitchedOutlet):
         op = function_name()
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse_Ok
+        # An active encoder border blocks homing (the descent halts at the border with a false
+        # IS_HOMED), so disable it before homing; `_advance_homing` re-enables it after the zero.
+        self._set_encoder_border(False)
         with self.stage_lock:
             result = self._call("command_home")
             if result != Result.Ok:
@@ -564,6 +710,12 @@ class Stage(Component, SwitchedOutlet):
         """Why the last homing failed, or None if it succeeded (or none has finished yet)."""
         return self._homing_error
 
+    @property
+    def move_error(self) -> str | None:
+        """Why the last move failed (stopped short of its target, #412), or None. Cleared when a
+        new move starts and when a move completes close enough to its target."""
+        return self._move_error
+
     def _advance_homing(self, hw_status: status_t, read_after_homing_began: bool) -> None:
         """Finish a homing from the timer: zero once stopped, or stop it once it has run too long."""
         started = self._homing_started_at
@@ -576,6 +728,10 @@ class Stage(Component, SwitchedOutlet):
                 return
             with self.stage_lock:
                 result = self._call("command_zero")
+            if result == Result.Ok:
+                # Re-establish the controller's encoder soft-border backstop in the fresh
+                # post-zero frame (home = 0, switch = -home_standoff). Best-effort, RAM only.
+                self._set_encoder_border(True)
             self._end_homing(None if result == Result.Ok else f"command_zero returned {RESULT_MAP.get(result, result)}")
         elif time.monotonic() - started > HOMING_TIMEOUT_SECONDS:
             # Stopped, not abandoned: an abandoned homing would still zero the stage when it
@@ -738,6 +894,11 @@ from pyximc import *
         """
         Shutdown routine for the **MAST** stage.  Makes it ``idle``
         """
+        # Best-effort courtesy: leave the controller without the encoder-border so a later XILab
+        # session can home. Not reached on a hard kill (e.g. VS Code's red-square stop); the next
+        # startup's reconcile + home re-establishes it.
+        if self.connected:
+            self._set_encoder_border(False)
         self.disconnect()
         self._was_shut_down = True
         # The machine's power_down_on_shutdown (opmode-design 4a); off by default.
@@ -975,35 +1136,54 @@ from pyximc import *
 
         if not self.is_moving:
             if self.is_active(StageActivities.Moving):
-                if self.is_stationary and not self.close_enough(self.target):
-                    #
-                    # The stage has been at the same position for a while,
-                    # but it is not close enough to the target position.
-                    # Try to nudge it to the target position.
-                    #
-                    boxed_log(
-                        logger,
-                        [
-                            "Stage is stationary, but not close enough to target: ",
-                            f"{self.position} != {self.target} (CLOSE_ENOUGH={self.conf.close_enough})",
-                            f"Moving to {self.target} again",
-                        ],
-                        center=True,
-                    )
-                    assert self.target is not None
-                    self.move_absolute(self.target)
-
-                elif self.close_enough(self.target):
-                    self.target = None
-                    self.end_activity(StageActivities.Moving)
+                if self.close_enough(self._leg_target):
+                    # The current leg arrived. If legs remain (the from-above final approach),
+                    # issue the next; otherwise the whole move is done.
+                    if self._move_plan:
+                        nxt = self._move_plan.pop(0)
+                        logger.info(f"{op}: reached pre-position {self._leg_target}, final approach to {nxt}")
+                        with self.stage_lock:
+                            self._call("command_move", nxt, 0)
+                        self._leg_target = nxt
+                        self.latest_positions.clear()
+                        self.ticks_at_start = self.position
+                        self.is_moving = True
+                        self._move_nudges = 0
+                    else:
+                        self.target = None
+                        self._leg_target = None
+                        self._move_error = None
+                        self.end_activity(StageActivities.Moving)
                 elif (hw_status.MvCmdSts & MvcmdStatus.MVCMD_ERROR) != 0:
+                    # Stopped short with a controller error (e.g. a limit-switch or encoder-border
+                    # hit): a LOUD failure, not a silent "arrived at the wrong place" (#412).
+                    self._move_error = f"move to {self.target} stopped at {self.position} with MVCMD_ERROR"
+                    logger.error(f"{op}: {self._move_error}")
+                    self._move_plan = []
                     self.end_activity(StageActivities.Moving)
-                    logger.error(
-                        f"{op}: move command 0x{hw_status.MvCmdSts & MvcmdStatus.MVCMD_NAME_BITS:08X} "
-                        + "ended with MVCMD_ERROR"
-                    )
                     with self.stage_lock:
                         self._clear_mvcmd_error(hw_status)
+                elif self.is_stationary and not self.close_enough(self._leg_target):
+                    # Stationary and off-target with no error: re-nudge a bounded number of times,
+                    # then give up loudly rather than re-issue forever (#412).
+                    if self._move_nudges < MAX_MOVE_NUDGES:
+                        self._move_nudges += 1
+                        logger.warning(
+                            f"{op}: stationary at {self.position} but leg target is {self._leg_target}; "
+                            + f"nudge {self._move_nudges}/{MAX_MOVE_NUDGES}"
+                        )
+                        with self.stage_lock:
+                            self._call("command_move", self._leg_target, 0)
+                        self.latest_positions.clear()
+                        self.is_moving = True
+                    else:
+                        self._move_error = (
+                            f"move to {self.target} did not reach {self._leg_target} after "
+                            + f"{MAX_MOVE_NUDGES} nudges (stuck at {self.position})"
+                        )
+                        logger.error(f"{op}: {self._move_error}")
+                        self._move_plan = []
+                        self.end_activity(StageActivities.Moving)
 
             if self.is_active(StageActivities.StartingUp) and self.close_enough(self.presets[STARTUP_PRESET]):
                 self.end_activity(StageActivities.StartingUp)
@@ -1144,10 +1324,40 @@ from pyximc import *
 
         preset_position = self.presets[preset]
         if self.close_enough(preset_position):
+            self._move_error = None  # already at the preset; clear any stale stop-short (#412)
             logger.info(f"{op}: not moving, {self.position=} is close enough to {preset_position=}")
             return CanonicalResponse_Ok
 
         return self.move_absolute(preset_position)
+
+    def _validate_target(self, position: int) -> str | None:
+        """None if `position` is within the soft travel range, else why it is rejected (#412)."""
+        if self.min_travel is None or self.max_travel is None:
+            return "travel limits unknown"
+        if not (self.min_travel <= position <= self.max_travel):
+            return f"out of range: {self.min_travel} <= position <= {self.max_travel} (got {position})"
+        return None
+
+    def _backlash_distance(self, target: int) -> int:
+        """From-above overshoot distance (Q5): the full cap above it, a fraction of the target below."""
+        d = self._defaults
+        return d.backlash_full if target > d.backlash_full else round(d.backlash_low_frac * target)
+
+    def _move_legs(self, target: int, current: int | None) -> list[int]:
+        """The `command_move` legs for a move to `target`.
+
+        From below (or current unknown): a single leg. From above: a pre-position
+        `P = max(target - backlash, travel_min)` then the target, so the final approach is upward
+        (takes up the screw backlash) and never goes below `travel_min`. Antiplay is off on the
+        controller (tier A), so a commanded leg lands where sent -- the driver owns the overshoot.
+        """
+        if current is not None and current <= target:
+            return [target]
+        # from-above, or current unknown -> treat as from-above (the safe default; position reads
+        # can be stale, #150). A misclassified from-below is harmless: antiplay-off lands exactly.
+        assert self.min_travel is not None
+        p = max(target - self._backlash_distance(target), self.min_travel)
+        return [target] if p >= target else [p, target]
 
     def move_absolute(self, position: int | str):
         op = function_name()
@@ -1167,26 +1377,36 @@ from pyximc import *
             # Ok, not None: this is the "already there" success, and returning None from a
             # route makes it HTTP 200 with a null body -- indistinguishable from a refusal
             # (#85, #47). It matters more now that every absolute move comes through here.
+            # We are at the target, so any earlier stop-short no longer holds: clear it, or a
+            # consumer's arrival check (#412) would read a stale failure after a no-op move.
+            self._move_error = None
             logger.info(f"{op}: not moving, {self.position=} is close enough to {position=}")
             return CanonicalResponse_Ok
 
-        if self.max_travel is None or self.min_travel is None:
-            return CanonicalResponse(errors=["cannot move - min_travel or max_travel is None"])
-
-        if not (self.min_travel <= position < self.max_travel):
-            return CanonicalResponse(errors=[f"out of range: {self.min_travel} <= position < {self.max_travel}"])
+        err = self._validate_target(position)
+        if err is not None:
+            return CanonicalResponse(errors=[f"{op}: {err}"])
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse(errors=[f"{op}: homing in progress; a move now would cut it short"])
+
+        # Plan the legs: a from-above move gets a driver-side backlash pre-position, then the
+        # target; `ontimer` issues the remaining legs as each arrives (Phase 3). The first leg is
+        # issued here.
+        legs = self._move_legs(position, self.position)
+        self._move_plan = legs[1:]
+        self._move_error = None
+        self._move_nudges = 0
+        first = legs[0]
         try:
             with self.stage_lock:
                 assert ximclib
-                response = self._call("command_move", position, 0)
+                response = self._call("command_move", first, 0)
                 if response != Result.Ok:
-                    msg = f"{op}: Failed to start stage move absolute (command_move({self.device}, {position}), {response=}"
+                    msg = f"{op}: command_move({self.device}, {first}) returned {RESULT_MAP.get(response, response)}"
                     logger.error(msg)
                     return CanonicalResponse(errors=[msg])
         except Exception as ex:
-            msg = f"{op}: Failed to start stage move absolute (command_move({self.device}, {position}), {ex=}"
+            msg = f"{op}: command_move({self.device}, {first}) raised {ex!r}"
             logger.exception(msg)
             return CanonicalResponse(errors=[msg])
 
@@ -1195,7 +1415,8 @@ from pyximc import *
         # has started (#150).
         self.latest_positions.clear()
         self.ticks_at_start = self.position
-        self.target = position
+        self.target = position  # the overall destination (status and callers read this)
+        self._leg_target = first  # the leg currently commanded; `ontimer` tracks arrival on it
         self.motion_start_time = datetime.datetime.now(datetime.UTC)
         # Set HERE, not left to `ontimer`. `is_moving` is refreshed only by that 2-second
         # poll, so between issuing the command and the next tick it still reads False --
@@ -1205,7 +1426,8 @@ from pyximc import *
         # transit. The flag now means "a move has been commanded and not yet observed to
         # finish", which is what every caller already assumed it meant.
         self.is_moving = True
-        self.start_activity(StageActivities.Moving, details=[f"from {self.position} to {self.target}"])
+        details = f"from {self.position} to {position}" + (f" (via {first})" if self._move_plan else "")
+        self.start_activity(StageActivities.Moving, details=[details])
 
         return CanonicalResponse_Ok
 
@@ -1228,22 +1450,10 @@ from pyximc import *
         if self.is_active(StageActivities.Homing):
             return CanonicalResponse(errors=[f"{op}: homing in progress; a move now would cut it short"])
 
-        try:
-            self.target = current_position + amount
-            self.is_moving = True  # before the command, for the reason in `move_absolute`
-            self.start_activity(StageActivities.Moving, details=[f"from {self.position} to {self.target}"])
-            with self.stage_lock:
-                assert ximclib
-                response = self._call("command_movr", amount, 0)
-            if response != Result.Ok:
-                msg = f"Failed to start stage move (command_movr({self.device}, {amount})"
-                logger.error(f"{op}: " + msg)
-                return CanonicalResponse(errors=[msg])
-        except Exception as ex:
-            msg = f"{op}: Failed to start stage move relative (command_movr({self.device}, {amount}), {ex=}"
-            logger.exception(msg)
-            return CanonicalResponse(errors=[msg])
-        return CanonicalResponse_Ok
+        # Resolve to an absolute target and join the common path. This is what finally gives a
+        # relative move the same range validation (#412 -- it had none and could drive past a
+        # limit) and the same from-above backlash as every other move.
+        return self.move_absolute(current_position + amount)
 
     @endpoint(tier=Tier.INTERFACE, completion=StageActivities.Aborting)
     def abort(self):
@@ -1304,6 +1514,8 @@ from pyximc import *
                 ret.append(f"{label}: homing")
             elif self._homing_error is not None:
                 ret.append(f"{label}: homing failed: {self._homing_error}")
+            elif self._move_error is not None:
+                ret.append(f"{label}: last move failed: {self._move_error}")
             elif self.is_moving:
                 # `at_preset` is False while moving; "not at a preset" would read like a fault.
                 ret.append(f"{label}: moving to '{self.target_preset_name()}'")

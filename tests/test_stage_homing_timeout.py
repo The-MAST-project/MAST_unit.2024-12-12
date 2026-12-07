@@ -68,6 +68,12 @@ def ximc(monkeypatch):
     monkeypatch.setattr(stage_module, "status_t", lambda: SimpleNamespace(Flags=0))
     monkeypatch.setattr(stage_module.Result, "Ok", OK, raising=False)
     monkeypatch.setattr(stage_module, "MvcmdStatus", SimpleNamespace(MVCMD_RUNNING=MVCMD_RUNNING, MVCMD_ERROR=MVCMD_ERROR))
+    # home() toggles the encoder border, so the border types it touches must be real-enough for the
+    # bitwise ops (pyximc is stubbed in tests, where `BorderFlags.*` would be a non-int stub).
+    monkeypatch.setattr(stage_module, "BorderFlags", SimpleNamespace(BORDER_IS_ENCODER=0x01))
+    monkeypatch.setattr(
+        stage_module, "edges_settings_t", lambda: SimpleNamespace(BorderFlags=0, LeftBorder=0, RightBorder=0)
+    )
     return fake
 
 
@@ -76,6 +82,10 @@ def stage(ximc, clock):
     s = object.__new__(_Stage)
     s.stage_lock = threading.Lock()
     s.device = 1
+    s._defaults = stage_module._FCU_DEFAULTS[stage_module.FcuVersion.v2]  # home toggles the encoder border
+    s._move_error = None
+    s._move_plan = []
+    s._leg_target = None
     s._controller_errors = 0x7  # no attribution reads: not this file's subject
     s.activities_ = set()
     s.start_activity = lambda a, **k: s.activities_.add(a)  # type: ignore[method-assign]
@@ -98,9 +108,14 @@ def test_the_homing_timeout_outlasts_a_homing_from_the_far_end():
     assert stage_module.HOMING_TIMEOUT_SECONDS >= 2 * MEASURED_FAR_END_HOMING_LOWER_BOUND_S
 
 
+def _motion_calls(ximc):
+    """`ximc.calls` without the encoder-border get/set that `home()` now toggles around a move (#448)."""
+    return [c for c in ximc.calls if "edges_settings" not in c]
+
+
 def test_home_starts_homing_and_returns_without_waiting(stage, ximc):
     assert stage.home().succeeded
-    assert ximc.calls == ["command_home"]
+    assert _motion_calls(ximc) == ["command_home"]
     assert stage.is_active(Homing) and stage.is_moving
 
 
@@ -111,7 +126,7 @@ def test_a_finished_homing_is_zeroed_and_ends(stage, ximc):
 
     stage._advance_homing(_status(MVCMD_HOME), read_after_homing_began=True)
 
-    assert ximc.calls == ["command_home", "command_zero"]
+    assert _motion_calls(ximc) == ["command_home", "command_zero"]
     assert not stage.is_active(Homing) and stage.homing_error is None
 
 
@@ -128,7 +143,7 @@ def test_an_overdue_homing_is_stopped_not_abandoned(stage, ximc, clock):
 
     stage._advance_homing(_status(MVCMD_HOME | MVCMD_RUNNING, position=2), read_after_homing_began=True)
 
-    assert ximc.calls == ["command_home", "command_stop"]
+    assert _motion_calls(ximc) == ["command_home", "command_stop"]
     assert not stage.is_active(Homing)
     assert "not home within" in stage.homing_error and "stopped at 2" in stage.homing_error
 

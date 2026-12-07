@@ -136,6 +136,7 @@ def _stub(**kw):
         "is_moving": False,
         "is_active": lambda _activity: False,  # not homing
         "_homing_error": None,
+        "_move_error": None,
     }
     return SimpleNamespace(**{**base, **kw})
 

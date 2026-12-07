@@ -314,6 +314,16 @@ class Acquirer:
         if not self._await_stage():
             self._abandon(op, acquisition_exposure_series)
             return ACQUISITION_CANCELLED
+        # "Finished moving" is not "arrived". A stop short of target -- a limit or encoder-border
+        # hit, or a persistent stall -- is a loud failure on the stage (#412); solving here would
+        # take the reference with the mirror in the wrong place, the very thing the mirror-out /
+        # SPEC phases exist to avoid.
+        move_error = self.unit.required_stage.move_error
+        if move_error is not None:
+            failure = f"stage did not reach '{preset.value}': {move_error}"
+            logger.error(f"{op}: {failure}")
+            self._unwind_failed_phase(acquisition_exposure_series)
+            return failure
         logger.info("sleeping additional 5 seconds to let the stage stop moving ...")
         if not self._cancellable_sleep(5):
             self._abandon(op, acquisition_exposure_series)

@@ -67,6 +67,28 @@ class TestASettleTimeout:
         assert stuck_stage.focuser.commanded == []
 
 
+class TestAStageThatStopsShort:
+    """The stage settled, but off the sky preset (`move_error` set, #412). Autofocusing there
+    would measure the wrong optical path, so the run must abort before it sweeps the focuser."""
+
+    @pytest.fixture
+    def stopped_short_stage(self, harness):
+        unit = Unit(max_tries=1)
+        unit.stage.move_error = "did not reach 'sky'"
+        return unit
+
+    def test_aborts_before_sweeping(self, harness, stopped_short_stage):
+        _run(harness, stopped_short_stage, [])
+
+        assert _cleaned_up(stopped_short_stage)
+        assert stopped_short_stage.focuser.commanded == []
+
+    def test_stops_tracking(self, harness, stopped_short_stage):
+        _run(harness, stopped_short_stage, [])
+
+        assert stopped_short_stage.mount.stopped_tracking == 1
+
+
 class TestAnAnalyserThatDidNotStart:
     def test_cleans_up_like_a_run_that_did_not_solve(self, harness):
         unit = Unit(max_tries=3)

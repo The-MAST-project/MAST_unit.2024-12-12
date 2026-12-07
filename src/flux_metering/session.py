@@ -362,12 +362,23 @@ class FluxMeteringSession:
             return True
 
         logger.info("flux metering: moving the folding mirror to SPEC")
-        stage.move_to_preset(StagePresetPosition.Spec)
+        response = stage.move_to_preset(StagePresetPosition.Spec)
+        if response is not None and response.failed:
+            # A refused move never starts, so `at_preset` would stay False and the loop below
+            # would burn the whole timeout before failing with a misleading message. Fail now.
+            self.state.last_error = f"stage move to 'spec' refused: {response.errors}"
+            return False
 
         deadline = time.monotonic() + STAGE_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             if self._stop.is_set():
                 self.state.last_error = "aborted while positioning the folding mirror"
+                return False
+            # A stop short of SPEC (a limit/border hit or a stall) sets move_error and ends the
+            # move (#412). Catch it here so we fail at once with the real reason, rather than
+            # waiting out the timeout because `at_preset` never becomes True.
+            if stage.move_error is not None:
+                self.state.last_error = f"the folding mirror did not reach SPEC: {stage.move_error}"
                 return False
             if stage.at_preset(StagePresetPosition.Spec):
                 logger.info(f"flux metering: folding mirror at SPEC (position={stage.position})")
