@@ -123,6 +123,7 @@ class FakeStage:
         self.moves: list = []
         self.is_moving = False
         self.position = 150000
+        self.move_error = None  # set non-None to simulate a stop short of the preset (#412)
 
     def at_preset(self, preset) -> bool:
         if not self._arrives:
@@ -778,6 +779,28 @@ def test_a_mirror_that_never_arrives_fails_the_run(session, monkeypatch):
 
     assert s._position_folding_mirror() is False
     assert "did not reach SPEC" in (s.state.last_error or "")
+
+
+def test_a_mirror_that_stops_short_fails_fast_with_the_reason(session):
+    """A stop short of SPEC sets move_error (#412); fail at once with that reason rather than
+    waiting out the whole timeout for a bare 'did not reach'."""
+    s, unit, _mount, _meter = session()
+    unit.stage = FakeStage(arrives=False)
+    unit.stage.move_error = "move to 334889 stopped at 50000 with MVCMD_ERROR"
+
+    assert s._position_folding_mirror() is False
+    assert "stopped at 50000 with MVCMD_ERROR" in (s.state.last_error or "")
+
+
+def test_a_refused_mirror_move_fails_the_run(session):
+    from common.canonical import CanonicalResponse
+
+    s, unit, _mount, _meter = session()
+    unit.stage = FakeStage(arrives=False)
+    unit.stage.move_to_preset = lambda preset: CanonicalResponse(errors=["out of range"])
+
+    assert s._position_folding_mirror() is False
+    assert "refused" in (s.state.last_error or "")
 
 
 def test_positioning_is_visible_in_the_status(session):
