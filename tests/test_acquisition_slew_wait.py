@@ -16,6 +16,7 @@ import acquirer as acquirer_module
 from acquirer import ACQUISITION_CANCELLED, Acquirer
 from common.activities import UnitActivities
 from common.config.rois import FcuVersion, SkyRoiConfig
+from common.interfaces.guiding import GuiderTypes
 from mount import SETTLE_START_GRACE_SECONDS, SLEW_SETTLE_TOLERANCE_ARCSEC
 
 SLEW_WAIT = "slew-wait"
@@ -104,6 +105,7 @@ class _Unit:
                 tries=1, exposure=1.0, binning=1, gain=None, rois={fcu_version: _SKY_ROI}, tolerance=tolerance
             ),
             guiding=SimpleNamespace(tolerance=tolerance),
+            guider=SimpleNamespace(method=GuiderTypes.Mast.value),  # acquirer reads guider.method (ZWO full-frame path)
         )
         self.mount = self.required_mount = _Mount(self.events, self, cancel_during_slew)
         self.clock = _Clock()

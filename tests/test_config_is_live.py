@@ -73,6 +73,14 @@ CONSTRUCTION_TIME = {
     ("imagers/ascom.py", "prog_id"): "the ASCOM driver the camera is bound to",
     ("imagers/__init__.py", "_prog_id"): "the ASCOM driver the backend was constructed with",
     ("phd2/phd2.py", "guiding_verification_timer"): "a RepeatTimer's period, fixed at construction",
+    ("mast_guider/backend.py", "_cycle"): (
+        "the guide cycle (core + pixel_to_sky + stateful policy) is built once per guiding session at "
+        "start_guiding; a config edit takes effect at the next start, not mid-session"
+    ),
+    ("mast_guider/backend.py", "_guide_log"): "the guide log is opened once per guiding session",
+    ("mast_guider/backend.py", "_validator"): (
+        "the inline validator's tolerance is fixed for the guiding session; rebuilt at the next start_guiding"
+    ),
 }
 
 
