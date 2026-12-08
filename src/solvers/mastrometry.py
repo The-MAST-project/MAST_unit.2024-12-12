@@ -119,6 +119,7 @@ class MastrometryDotNet(SolverInterface):
         image_header: fits.Header | None = None,
         input_name: str | None = None,
         input_binning: int = 1,
+        cpu_limit_seconds: int = 30,
     ) -> SolvingResult | None:
         """
         MAST specific astrometry.net solver implementation.
@@ -166,6 +167,11 @@ class MastrometryDotNet(SolverInterface):
         independent of the array/path choice (a ZWO acquisition saves a binned *file*; the guider holds a binned
         *array*). A pre-binned frame (`input_binning != 1`) is solved only through the `selective` grid stage, which uses
         it as delivered; the plain downsample path would bin it again, so it is refused.
+
+        `cpu_limit_seconds` caps `solve-field`'s CPU time per attempt (`--cpulimit`). The default 30 is the
+        acquisition value; the guider's validation passes a few seconds so a pathological field cannot stall
+        the (synchronous) guide loop -- a solve that does not finish in budget is a failed validation, which
+        the loop skips.
         """
 
         self.unit: Unit | None = unit
@@ -224,6 +230,7 @@ class MastrometryDotNet(SolverInterface):
                 image_array,
                 image_header,
                 input_binning,
+                cpu_limit_seconds,
             )
         finally:
             # The solved frame (it carries the WCS -- MAST_unit#27) and the solver's own
@@ -286,6 +293,7 @@ class MastrometryDotNet(SolverInterface):
         image_array: np.ndarray | None = None,
         image_header: fits.Header | None = None,
         input_binning: int = 1,
+        cpu_limit_seconds: int = 30,
     ) -> SolvingResult | None:
         unit = self.unit
 
@@ -524,7 +532,7 @@ class MastrometryDotNet(SolverInterface):
                 "--no-plots",
                 "--overwrite",
                 "--cpulimit",
-                "30",  # timeout in seconds
+                str(cpu_limit_seconds),  # CPU-seconds cap per solve-field attempt
                 "--solved",
                 "none",
                 "--match",
