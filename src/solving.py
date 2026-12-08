@@ -169,6 +169,7 @@ class Solver(SolverInterface):
         image_header: Any = None,
         artifacts_dir: Any = None,
         input_name: str | None = None,
+        cpu_limit_seconds: int = 30,
     ) -> SolvingResult | None:
         """Solve a frame already in memory (design §3.1 array route), taking **no exposure** -- the caller
         (the in-house guider) already holds the frame. Only a backend that advertises `solves_in_memory`
@@ -192,6 +193,7 @@ class Solver(SolverInterface):
             source_selection=source_selection,
             artifacts_dir=artifacts_dir,
             input_name=input_name,
+            cpu_limit_seconds=cpu_limit_seconds,
             keep_artifacts=False,
         )
         self.latest_result = result

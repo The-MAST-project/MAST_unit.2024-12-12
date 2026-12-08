@@ -57,6 +57,19 @@ FULL_SCALE_ADU = 65535.0
 #: How often the loop runs an inline validation solve (design §3.3, "once a minute"). Time-based, so
 #: it is independent of the cadence; a validation round pauses guiding for one solve, which is benign.
 VALIDATION_INTERVAL_SECONDS = 60.0
+#: CPU-seconds budget for a validation solve-field attempt. A clean field solves in well under a second
+#: (~0.65 s on mast08); this caps a pathological field so it cannot stall the synchronous guide loop --
+#: a solve over budget is a failed validation, which the loop skips. Small because validation is frequent
+#: and best-effort, unlike an acquisition solve (which keeps the 30 s default).
+VALIDATION_SOLVE_CPU_SECONDS = 8
+#: Validation gates (design §3.3), provisional defaults pending the config surface: a solve with fewer
+#: matched stars is not trusted (our mirror-in solves match 37-42), and a reference shift larger than this
+#: is not applied (the guiding tolerance is ~1-2").
+VALIDATION_MIN_MATCHED_STARS = 8
+VALIDATION_MAX_SHIFT_ARCSEC = 10.0
+#: The fold-mirror stage is not expected to move at all while guiding; a change beyond this (stage units)
+#: invalidates the shadow geometry cached at the reference (§3.3).
+SHADOW_STAGE_MOVE_TOLERANCE = 5.0
 
 
 class MastGuider(GuiderInterface):
@@ -79,8 +92,12 @@ class MastGuider(GuiderInterface):
         self._last_validation: float = 0.0
         #: the fold-mirror shadow detected once at the reference (design §3.3), reused by every validation solve.
         self._shadow = None
+        #: the fold-mirror stage position when the shadow was detected; if it moves, the cached shadow is dropped.
+        self._shadow_stage_position = None
         #: the loop's current in-memory frame, handed to the validation solve so it takes no exposure of its own.
         self._last_frame = None
+        #: the last cycle's measurement (the loop's drift g on `_last_frame`), subtracted in validation (E - g).
+        self._last_measurement = None
 
     # --- GuiderInterface -------------------------------------------------------------------------
 
@@ -182,6 +199,7 @@ class MastGuider(GuiderInterface):
         frame = self._capture()
         shadow = detect_mirror_shadow(frame)
         self._shadow = shadow  # detected once here (fold mirror at SPEC); reused by every validation solve (§3.3)
+        self._shadow_stage_position = self._stage_position()  # the geometry holds only while the stage stays put
         return core.reference(frame, shadow=shadow, optical_center=fibre, low_coma_radius=self._low_coma_radius_binned())
 
     def _low_coma_radius_binned(self) -> float | None:
@@ -199,7 +217,12 @@ class MastGuider(GuiderInterface):
         guiding box's radius (quadrature of the per-axis tolerances)."""
         conf = self.unit.unit_conf.guiding
         tolerance_arcsec = float((conf.tolerance.ra_arcsec**2 + conf.tolerance.dec_arcsec**2) ** 0.5)
-        self._validator = GuideValidator(pixel_to_sky, tolerance_arcsec)
+        self._validator = GuideValidator(
+            pixel_to_sky,
+            tolerance_arcsec,
+            min_matched_stars=VALIDATION_MIN_MATCHED_STARS,
+            max_shift_arcsec=VALIDATION_MAX_SHIFT_ARCSEC,
+        )
         acquisition = self.unit.acquirer.latest_acquisition
         self._target = Coord(
             ra=Angle(acquisition.target_ra, unit="hourangle"),
@@ -216,6 +239,7 @@ class MastGuider(GuiderInterface):
             frame = self._capture()
             self._last_frame = frame  # the validation solve reuses this exact frame (§3.3): no exposure of its own
             result = self._cycle.cycle(frame)
+            self._last_measurement = result.measurement  # g on this frame, for E - g in validation
             if result.decision == APPLIED and result.correction_arcsec is not None:
                 corrector.apply(result.correction_arcsec[0], result.correction_arcsec[1])
             self._log_cycle(result)
@@ -240,12 +264,15 @@ class MastGuider(GuiderInterface):
         if now - self._last_validation < VALIDATION_INTERVAL_SECONDS:
             return
         self._last_validation = now
+        self._check_shadow_stage()
         try:
             solution = self._solve_now(self._last_frame)
         except Exception:  # noqa: BLE001 -- a solve failure is a failed validation, not a crash
             logger.exception("validation solve failed")
             solution = None
-        self._act_on_validation(self._validator.validate(solution))
+        m = self._last_measurement
+        drift = (m.dx, m.dy) if m is not None else (0.0, 0.0)  # the loop's g on this frame (E - g)
+        self._act_on_validation(self._validator.validate(solution, drift))
 
     def _act_on_validation(self, result) -> None:
         """A correctable error shifts the reference (the loop drives it out, clamped and ramped); an
@@ -267,6 +294,26 @@ class MastGuider(GuiderInterface):
                     VALIDATION, result=result.decision, error_arcsec=result.error_arcsec, reason=result.reason
                 )
 
+    def _stage_position(self):
+        """The fold-mirror stage position, or None if there is no stage / position to read."""
+        return getattr(getattr(self.unit, "stage", None), "position", None)
+
+    def _check_shadow_stage(self) -> None:
+        """If the fold-mirror stage has moved since the reference, the cached shadow geometry (§3.3) no
+        longer applies: drop it so the next validation solve detects afresh, and log it. Never raises; it
+        logs only the once (after the model is dropped, there is nothing left to check)."""
+        if self._shadow is None or self._shadow_stage_position is None:
+            return
+        pos = self._stage_position()
+        if pos is None or abs(pos - self._shadow_stage_position) <= SHADOW_STAGE_MOVE_TOLERANCE:
+            return
+        logger.warning(
+            f"fold-mirror stage moved during guiding ({self._shadow_stage_position} -> {pos}); dropping cached shadow"
+        )
+        self._shadow = None
+        if self._guide_log is not None:
+            self._guide_log.event(ALERT, reason="shadow_stage_moved", detail=f"{self._shadow_stage_position}->{pos}")
+
     def _solve_now(self, frame):
         """Solve `frame` -- the loop's current binning-2 frame, already in memory -- through the solver's
         array route (design §3.1): no separate exposure, no gap in guiding. The frame is the solve grid
@@ -287,6 +334,7 @@ class MastGuider(GuiderInterface):
                 shadow=self._shadow,
                 artifacts_dir=Path(self._validation_folder) if self._validation_folder else None,
                 input_name=name,
+                cpu_limit_seconds=VALIDATION_SOLVE_CPU_SECONDS,
             )
         finally:
             self.unit.end_activity(UnitActivities.Solving)

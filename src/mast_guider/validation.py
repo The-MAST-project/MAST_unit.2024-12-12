@@ -7,20 +7,22 @@ fibre actually point now, versus the lock (where the target belongs)?
 
 - within tolerance -> ``VALID_OK``: nothing to do.
 - a correctable error -> ``VALID_SHIFT`` with a **reference shift** in binned px: how far the target has
-  walked from the fibre. The loop applies it by shifting the guide-star reference positions, so the
-  next differential measure reads it as a drift and the normal policy nulls it (clamped, ramped). One
-  correction authority (the loop); validation never commands the mount.
+  walked from the fibre, **less the loop's own drift ``g`` on the same frame** (``E - g``), so the part
+  the loop is already nulling is not applied twice. The loop applies the shift to the guide-star
+  reference positions, the next differential measure reads it as a drift, and the normal policy nulls it
+  (clamped, ramped). One correction authority (the loop); validation never commands the mount.
 - too large to chase (``> alert_factor x`` tolerance), or repeated solve failures -> ``VALID_ALERT``:
   the field is likely lost -- flag it rather than slew the mount toward a possibly-bad solve.
 - a single solve failure -> ``VALID_SOLVE_FAILED``: skip this round, keep guiding differentially.
 
-Pure: it takes a solved `SolvingSolution` (or ``None`` for a failed solve) and decides. Running the
-solve (its own exposure, through the unit solver) is the backend's hardware part; this is unit-tested
-like `guide_cycle`.
+Pure: it takes a solved `SolvingSolution` (or ``None`` for a failed solve) and the loop's drift ``g``
+and decides. Running the solve (reusing the loop's current frame, design §3.1) is the backend's
+hardware part; this is unit-tested like `guide_cycle`.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from .pixel_to_sky import PixelToSky
@@ -82,19 +84,34 @@ class GuideValidator:
         *,
         alert_factor: float = DEFAULT_ALERT_FACTOR,
         max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        min_matched_stars: int = 0,
+        max_shift_arcsec: float | None = None,
     ):
         self.pixel_to_sky = pixel_to_sky
         self.tolerance_arcsec = float(tolerance_arcsec)
         self.alert_factor = float(alert_factor)
         self.max_consecutive_failures = int(max_consecutive_failures)
+        #: gates (design §3.3): a solve with fewer matched stars is not trusted; a reference shift larger
+        #: than this is not applied. 0 / None turn a gate off (further gates -- residual, scale/rotation --
+        #: arrive with the config surface).
+        self.min_matched_stars = int(min_matched_stars)
+        self.max_shift_arcsec = max_shift_arcsec
         self._consecutive_failures = 0
 
     @property
     def consecutive_failures(self) -> int:
         return self._consecutive_failures
 
-    def validate(self, solution) -> ValidationResult:
-        """Decide from ``solution`` (a succeeded `SolvingSolution`, or ``None`` for a failed solve)."""
+    def validate(self, solution, drift_px: tuple[float, float] = (0.0, 0.0)) -> ValidationResult:
+        """Decide from ``solution`` (a succeeded `SolvingSolution`, or ``None`` for a failed solve) and
+        ``drift_px`` -- the loop's own displacement ``g`` on the *same* frame (the tracker's
+        ``measurement.dx/dy``, binned px, current minus reference).
+
+        The reference shift is the plan's ``E - g``: the solve says the target is off the fibre by ``E``
+        (``_reference_shift_px``), but the loop is *already* driving ``g`` out, so shifting the reference
+        by the full ``E`` would overshoot by ``g``. In this code's signs that is ``solve_shift + drift_px``
+        -- with a perfect reference the solve sees only the loop's drift, ``solve_shift = -g``, and the two
+        cancel to a zero reference shift, which is correct (the loop handles it alone)."""
         if solution is None:
             self._consecutive_failures += 1
             if self._consecutive_failures >= self.max_consecutive_failures:
@@ -105,6 +122,15 @@ class GuideValidator:
         except ValueError as ex:  # a solve without a CD matrix is unusable, like a failure
             self._consecutive_failures += 1
             return ValidationResult(VALID_SOLVE_FAILED, reason=f"unusable solution: {ex}")
+
+        # Gate: too few matched stars -> do not trust the solve (counts as a failure, so a run of them alerts).
+        matched = getattr(solution, "matched_stars", None)
+        if self.min_matched_stars and matched is not None and matched < self.min_matched_stars:
+            self._consecutive_failures += 1
+            reason = f"only {matched} matched stars (< {self.min_matched_stars})"
+            if self._consecutive_failures >= self.max_consecutive_failures:
+                return ValidationResult(VALID_ALERT, reason=reason)
+            return ValidationResult(VALID_SOLVE_FAILED, reason=reason)
         self._consecutive_failures = 0
 
         error_arcsec = _separation_arcsec(self.pixel_to_sky.lock, now.lock)  # lock vs fibre-points-now
@@ -112,5 +138,16 @@ class GuideValidator:
             return ValidationResult(VALID_OK, error_arcsec=error_arcsec)
         if error_arcsec > self.alert_factor * self.tolerance_arcsec:
             return ValidationResult(VALID_ALERT, error_arcsec=error_arcsec, reason="out of position")
-        shift_px = _reference_shift_px(now, self.pixel_to_sky.lock, self.pixel_to_sky.crpix)
+        solve_shift = _reference_shift_px(now, self.pixel_to_sky.lock, self.pixel_to_sky.crpix)
+        shift_px = (solve_shift[0] + drift_px[0], solve_shift[1] + drift_px[1])  # E - g (see the method docstring)
+
+        # Gate: a reference shift larger than max_shift_arcsec is not applied (changes nothing, reported) --
+        # e.g. a noisy g, or a solve off in a way |E| did not catch.
+        if self.max_shift_arcsec is not None:
+            scale = getattr(solution, "pixel_scale", None)  # arcsec per binned px
+            if scale is not None:
+                shift_arcsec = math.hypot(*shift_px) * float(scale)
+                if shift_arcsec > self.max_shift_arcsec:
+                    reason = f'reference shift {shift_arcsec:.2f}" exceeds max_shift_arcsec {self.max_shift_arcsec}'
+                    return ValidationResult(VALID_SOLVE_FAILED, error_arcsec=error_arcsec, reason=reason)
         return ValidationResult(VALID_SHIFT, error_arcsec=error_arcsec, shift_px=shift_px)
