@@ -22,6 +22,7 @@ unit-tested in `guide_cycle`; this part drives hardware and is validated on a un
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import time
 from pathlib import Path
@@ -33,6 +34,7 @@ from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.filer import Filer
 from common.interfaces.guiding import GuiderInterface
 from common.mast_logging import get_logger, observing_night
+from common.models.statuses import PHD2GuiderStatus
 from common.paths import PathMaker
 from common.utils import Coord, boxed_log, function_name
 from imaging.mirror_shadow import detect_mirror_shadow
@@ -72,6 +74,9 @@ VALIDATION_MAX_SHIFT_ARCSEC = 10.0
 #: The fold-mirror stage is not expected to move at all while guiding; a change beyond this (stage units)
 #: invalidates the shadow geometry cached at the reference (§3.3).
 SHADOW_STAGE_MOVE_TOLERANCE = 5.0
+#: `app_state` words, shared with the solving guider so a reader of `GuiderStatus.backend` sees one vocabulary.
+APP_STATE_GUIDING = "Guiding"
+APP_STATE_STOPPED = "Stopped"
 
 
 class MastGuider(GuiderInterface):
@@ -100,6 +105,8 @@ class MastGuider(GuiderInterface):
         self._last_frame = None
         #: the last cycle's measurement (the loop's drift g on `_last_frame`), subtracted in validation (E - g).
         self._last_measurement = None
+        #: the last cycle's result, for the status payload (error, scatter, whether the lock is held).
+        self._last_result = None
 
     # --- GuiderInterface -------------------------------------------------------------------------
 
@@ -143,12 +150,46 @@ class MastGuider(GuiderInterface):
         """Clear the Guiding flag; the loop sees it and unwinds (teardown ships the guide log)."""
         self.unit.end_activity(UnitActivities.Guiding)
 
-    def status(self):
-        return None
+    def status(self) -> PHD2GuiderStatus:
+        return self.guider_status()
 
-    def guider_status(self):
-        """The facade's `status()` asks the backend for this; the mast guider has no extra payload."""
-        return None
+    def guider_status(self) -> PHD2GuiderStatus:
+        """The backend payload for `Guider.status()`, in the shared `PHD2GuiderStatus` shape (as the solving
+        guider uses). The fields carry the mast guider's own quantities:
+
+        - ``is_guiding``: the loop is running;
+        - ``is_settling``: **the FCU-v2 handover gate** -- True until the lock is held *and* the latest
+          error is within the guiding tolerance; a lost lock or an out-of-box error keeps it True, so a
+          handover waits for ``is_guiding and not is_settling``;
+        - ``avg_dist``: the latest frame's error (arcsec, the quadrature of the RA/Dec correction), not a
+          running average; ``scatter_px``: the inter-star scatter on that frame.
+
+        ``sky_quality`` is left None (the mast loop does not measure it yet)."""
+        if not self.is_guiding:
+            return PHD2GuiderStatus(identifier="mast", is_guiding=False, app_state=APP_STATE_STOPPED)
+        r = self._last_result
+        error_arcsec = None
+        scatter_px = None
+        settled = False
+        if r is not None:
+            scatter_px = r.scatter_px
+            if r.error_arcsec is not None:
+                error_arcsec = math.hypot(r.error_arcsec[0], r.error_arcsec[1])
+            lock_held = r.measurement is not None
+            settled = lock_held and error_arcsec is not None and error_arcsec <= self._tolerance_live()
+        return PHD2GuiderStatus(
+            identifier="mast",
+            is_guiding=True,
+            is_settling=not settled,
+            app_state=APP_STATE_GUIDING,
+            avg_dist=error_arcsec,
+            scatter_px=scatter_px,
+        )
+
+    def _tolerance_live(self) -> float:
+        """The guiding box radius (quadrature of the per-axis tolerances), read live from config."""
+        t = self.unit.unit_conf.guiding.tolerance
+        return float((t.ra_arcsec**2 + t.dec_arcsec**2) ** 0.5)
 
     @property
     def is_guiding(self) -> bool:
@@ -230,9 +271,10 @@ class MastGuider(GuiderInterface):
         """Build the inline validator (design §3.3) and stash what a validation solve needs: the
         acquisition target (the solve's hint) and a folder for its frames. The tolerance is the
         guiding box's radius (quadrature of the per-axis tolerances)."""
-        conf = self.unit.unit_conf.guiding
-        tolerance_arcsec = float((conf.tolerance.ra_arcsec**2 + conf.tolerance.dec_arcsec**2) ** 0.5)
-        v = self._validation_conf()
+        tolerance_arcsec = self._tolerance_live()
+        # Read inline (not via `_validation_conf`) so the validator is seen as the construction-time config
+        # snapshot it is (test_config_is_live CONSTRUCTION_TIME `_validator`); a config edit lands at the next start.
+        v = getattr(self.unit.unit_conf.guiding, "validation", None)
         scale, rotation = self._reference_scale_rotation()  # the reused solve's, for the scale/rotation gate
         self._validator = GuideValidator(
             pixel_to_sky,
@@ -262,6 +304,7 @@ class MastGuider(GuiderInterface):
             self._last_frame = frame  # the validation solve reuses this exact frame (§3.3): no exposure of its own
             result = self._cycle.cycle(frame)
             self._last_measurement = result.measurement  # g on this frame, for E - g in validation
+            self._last_result = result  # for the status payload (error, scatter, lock held)
             if result.decision == APPLIED and result.correction_arcsec is not None:
                 corrector.apply(result.correction_arcsec[0], result.correction_arcsec[1])
             self._log_cycle(result)
