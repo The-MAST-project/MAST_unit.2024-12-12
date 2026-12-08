@@ -59,6 +59,9 @@ def downsampled_frame_path(scratch: Path, input_image_path: str) -> Path:
 class MastrometryDotNet(SolverInterface):
     #: `Solver.solve` hands a backend that says so the acquisition's cached shadow model (`solve(shadow=)`).
     selects_sources = True
+    #: This backend's `solve` accepts an in-memory frame (`image_array` + `image_header`), so the facade's
+    #: `solve_in_memory` can route to it. The PHD2-era backends read a file only.
+    solves_in_memory = True
     """
     A PlateSolverInterface implementation that uses the astrometry.net solver
      (same as AstrometryDotNetSolver) but handles image downsampling and cropping
@@ -115,6 +118,7 @@ class MastrometryDotNet(SolverInterface):
         image_array: np.ndarray | None = None,
         image_header: fits.Header | None = None,
         input_name: str | None = None,
+        input_binning: int = 1,
     ) -> SolvingResult | None:
         """
         MAST specific astrometry.net solver implementation.
@@ -156,6 +160,12 @@ class MastrometryDotNet(SolverInterface):
         the array valid until the call returns** (the ZWO buffer is reused by the next exposure), and **must pass
         `artifacts_dir`**: there is no input file whose folder the artifacts could follow. The path form is unchanged
         and stays the only route for the PHD2 stack, which has no in-memory frame.
+
+        `input_binning` -- the binning the frame (array or file) is already at: 1 (PHD2, unbinned -- downsampled to the
+        2x2 solve grid as always) or 2 (the ZWO imager's hardware binning -- the frame *is* the solve grid). It is
+        independent of the array/path choice (a ZWO acquisition saves a binned *file*; the guider holds a binned
+        *array*). A pre-binned frame (`input_binning != 1`) is solved only through the `selective` grid stage, which uses
+        it as delivered; the plain downsample path would bin it again, so it is refused.
         """
 
         self.unit: Unit | None = unit
@@ -213,6 +223,7 @@ class MastrometryDotNet(SolverInterface):
                 frame_name,
                 image_array,
                 image_header,
+                input_binning,
             )
         finally:
             # The solved frame (it carries the WCS -- MAST_unit#27) and the solver's own
@@ -274,6 +285,7 @@ class MastrometryDotNet(SolverInterface):
         frame_name: str = "in-memory.fits",
         image_array: np.ndarray | None = None,
         image_header: fits.Header | None = None,
+        input_binning: int = 1,
     ) -> SolvingResult | None:
         unit = self.unit
 
@@ -315,28 +327,35 @@ class MastrometryDotNet(SolverInterface):
 
             fcu_version = self.unit.fcu_version if self.unit else FcuVersion.v2
 
-            match phase:
-                case "sky":
-                    assert fcu_version in unit_conf.acquisition.rois
-                    cfg = cast(SkyRoiConfig, unit_conf.acquisition.rois[fcu_version])
-                    sky_roi = SkyRoi(sky_x=cfg.sky_x, sky_y=cfg.sky_y, width=cfg.width, height=cfg.height)
+            # The array route (the in-house guider, design §3.3) solves the WHOLE frame with CRPIX at the
+            # fibre: the selective stage restricts the work to the region about the fibre, so there is no
+            # ROI to crop, and the phase's guiding ROI -- unbinned pixels, derived for a file -- does not
+            # apply to a binned in-memory frame. The fibre_xy branch below sets CRPIX.
+            if image_array is not None:
+                pass  # imager_roi stays None
+            else:
+                match phase:
+                    case "sky":
+                        assert fcu_version in unit_conf.acquisition.rois
+                        cfg = cast(SkyRoiConfig, unit_conf.acquisition.rois[fcu_version])
+                        sky_roi = SkyRoi(sky_x=cfg.sky_x, sky_y=cfg.sky_y, width=cfg.width, height=cfg.height)
 
-                    imager_roi = ImagerRoi.from_other(sky_roi)
+                        imager_roi = ImagerRoi.from_other(sky_roi)
 
-                case "spec":
-                    from common import asi
+                    case "spec":
+                        from common import asi
 
-                    camera_x_size = asi.ASI_294MM_WIDTH
-                    camera_y_size = asi.ASI_294MM_HEIGHT
-                    assert fcu_version in unit_conf.guiding.rois
-                    cfg = cast(SpecRoiConfig, unit_conf.guiding.rois[fcu_version])
+                        camera_x_size = asi.ASI_294MM_WIDTH
+                        camera_y_size = asi.ASI_294MM_HEIGHT
+                        assert fcu_version in unit_conf.guiding.rois
+                        cfg = cast(SpecRoiConfig, unit_conf.guiding.rois[fcu_version])
 
-                    imager_roi = derived_guiding_roi(cfg, camera_x_size, camera_y_size, unit_conf.guiding.binning)
+                        imager_roi = derived_guiding_roi(cfg, camera_x_size, camera_y_size, unit_conf.guiding.binning)
 
-                case _:
-                    # No ROI and no recognized phase: leave imager_roi=None
-                    # → no crop, refpix stays None, solve-field uses --crpix-center
-                    pass
+                    case _:
+                        # No ROI and no recognized phase: leave imager_roi=None
+                        # → no crop, refpix stays None, solve-field uses --crpix-center
+                        pass
 
             if imager_roi is not None:
                 if imager_roi.x + imager_roi.width > width or imager_roi.y + imager_roi.height > height:
@@ -407,6 +426,7 @@ class MastrometryDotNet(SolverInterface):
                     frame_shape=(height, width),
                     shadow=shadow if shadow is not None and tuple(shadow.image_shape) == tuple(data.shape) else None,
                     center=selection_center,
+                    input_binning=input_binning,
                 )
                 if stage.selection is not None and stage.selection.status == "ok":
                     # The selection's area, for the star map to draw (solvers/star_map.py).
@@ -429,6 +449,13 @@ class MastrometryDotNet(SolverInterface):
                 data = stage.data  # darkened, for shadowed; the input otherwise
 
             grid = stage.grid if stage is not None else None
+            if input_binning != 1 and grid is None:
+                # The plain path below block-means by `downsample_factor`, which would bin an
+                # already-binned frame a second time. Only the selective grid stage uses it as delivered.
+                raise ValueError(
+                    f"{function_name()}: a frame already binned {input_binning}x can only be solved "
+                    f"through the selective stage (source_selection.mode='{selection_settings.mode}')"
+                )
             if grid is not None:
                 # The selective stage has already brought the frame to the solve grid (hot pixels filled at full resolution,
                 # blocks averaged): that is the image, and the xylist is in its pixels. Its first block is the sensor's, so

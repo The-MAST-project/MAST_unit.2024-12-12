@@ -201,6 +201,7 @@ def _prepare_selective(
     frame_shape: tuple[int, int] | None,
     shadow: ShadowModel | None,
     center: tuple[float, float] | None,
+    input_binning: int = 1,
 ) -> StageResult:
     """The selective stage: the frame is brought to the 2x2 solve grid, and the stars are selected there.
 
@@ -217,7 +218,9 @@ def _prepare_selective(
     saturation, _source = resolve_full_scale(settings.params, header, data)
 
     started = time.monotonic()
-    grid = to_solve_grid(data, FrameInfo(binning=1, full_shape=shape, origin=origin, saturation_adu=saturation), hp)
+    grid = to_solve_grid(
+        data, FrameInfo(binning=input_binning, full_shape=shape, origin=origin, saturation_adu=saturation), hp
+    )
     result.grid = grid
     result.hot_pixels_filled = grid.hot_filled
     result.timings["downsample"] = time.monotonic() - started
@@ -245,13 +248,20 @@ def _prepare_selective(
         if center is not None
         else (origin[0] + (nx - 1) / 2.0, origin[1] + (ny - 1) / 2.0)
     )
+    # The frame is already at binning `input_binning`; the solve grid is `grid.factor` from the unbinned
+    # sensor, so the stage still has to bin by `extra = grid.factor // input_binning` -- 2 for an unbinned
+    # frame (PHD2), 1 (a no-op) for a ZWO frame already binned 2. `select_on_grid` takes the fibre and the
+    # low-coma radius in UNBINNED pixels and divides by `grid.factor` itself, so the geometric radius, which
+    # is measured on this (possibly binned) frame, is scaled back to unbinned (`* input_binning`); the fibre
+    # is already unbinned (the caller passes it so).
+    extra = grid.factor // input_binning
     result.selection = select_on_grid(
         grid,
         settings.params,
         fibre_xy=fibre,
-        low_coma_radius_px=settings.params.geometric_low_coma_fraction * min(ny, nx),
+        low_coma_radius_px=settings.params.geometric_low_coma_fraction * min(ny, nx) * input_binning,
         saturation_adu=saturation,
-        shadow=result.shadow.binned(grid.factor) if shadow_present else None,
+        shadow=(result.shadow.binned(extra) if extra != 1 else result.shadow) if shadow_present else None,
     )
     result.timings["select"] = time.monotonic() - started
     result.solved_from = "xylist"
@@ -268,8 +278,13 @@ def prepare(
     frame_shape: tuple[int, int] | None = None,
     shadow: ShadowModel | None = None,
     center: tuple[float, float] | None = None,
+    input_binning: int = 1,
 ) -> StageResult:
-    """Run the stage on the (cropped, unbinned) frame. `settings.mode` must not be ``original``.
+    """Run the stage on the (cropped) frame. `settings.mode` must not be ``original``.
+
+    `input_binning` is the binning the frame is already at: 1 (PHD2, unbinned -- the stage bins it to the
+    2x2 solve grid) or 2 (the ZWO imager's hardware binning -- the frame *is* the solve grid, used as
+    delivered). It is threaded into `_prepare_selective`; see there.
 
     `center` is the point the search for stars grows out from, in the pixels of `data`: **the fibre pixel**, the point
     whose position the solve reports (CRPIX). The selection starts at the low-coma radius about it and widens until it
@@ -287,7 +302,7 @@ def prepare(
     """
     assert settings.mode != "original", "prepare() is not called for the original stage"
     if settings.mode == "selective":
-        return _prepare_selective(data, header, settings, origin, frame_shape, shadow, center)
+        return _prepare_selective(data, header, settings, origin, frame_shape, shadow, center, input_binning)
     result = StageResult(settings=settings, data=data)
     started = time.monotonic()
     data, result.hot_pixels_filled = _fill_hot_pixels(data, settings, origin, frame_shape)

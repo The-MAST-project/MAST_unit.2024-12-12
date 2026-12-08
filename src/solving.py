@@ -156,6 +156,47 @@ class Solver(SolverInterface):
                 return selecting.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase, shadow=shadow)
             return self._backend.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase)
 
+    def solve_in_memory(
+        self,
+        image_array,
+        target: Coord,
+        phase: Const.SolvingPhase,
+        *,
+        input_binning: int,
+        fibre_xy: tuple[int, int] | None = None,
+        shadow: Any = None,
+        source_selection: Any = None,
+        image_header: Any = None,
+        artifacts_dir: Any = None,
+        input_name: str | None = None,
+    ) -> SolvingResult | None:
+        """Solve a frame already in memory (design §3.1 array route), taking **no exposure** -- the caller
+        (the in-house guider) already holds the frame. Only a backend that advertises `solves_in_memory`
+        can: the PHD2-era backends read a file. The caller passes the frame's `input_binning` (the ZWO
+        stack is 2) and the cached `shadow`; `keep_artifacts` is off (the guide log records the result).
+        Sets and returns `latest_result`."""
+        op = function_name()
+        assert self._backend is not None, f"{op}: self._backend is None"
+        if not getattr(self._backend, "solves_in_memory", False):
+            raise SolverError(f"{op}: backend '{self._backend.name}' cannot solve an in-memory frame")
+        backend: Any = self._backend  # the SolverInterface.solve signature has none of these keywords
+        result = backend.solve(
+            unit=self.unit,
+            phase=phase,
+            target=target,
+            image_array=image_array,
+            image_header=image_header,
+            input_binning=input_binning,
+            fibre_xy=fibre_xy,
+            shadow=shadow,
+            source_selection=source_selection,
+            artifacts_dir=artifacts_dir,
+            input_name=input_name,
+            keep_artifacts=False,
+        )
+        self.latest_result = result
+        return result
+
     def _shadow_for(self, image_path: str | None, phase: str):
         """The current acquisition's cached shadow model of this full frame, or None -- no acquisition, the
         source selection is `original` (which needs no shadow), or detection failed. Never raises."""
