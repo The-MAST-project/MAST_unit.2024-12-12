@@ -3,10 +3,12 @@ import os
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 from astropy.coordinates import Angle
 from astropy.io import fits
 
@@ -110,6 +112,9 @@ class MastrometryDotNet(SolverInterface):
         artifacts_dir: Path | None = None,
         fibre_xy: tuple[int, int] | None = None,
         shadow: ShadowModel | None = None,
+        image_array: np.ndarray | None = None,
+        image_header: fits.Header | None = None,
+        input_name: str | None = None,
     ) -> SolvingResult | None:
         """
         MAST specific astrometry.net solver implementation.
@@ -140,6 +145,17 @@ class MastrometryDotNet(SolverInterface):
         `shadow` (the unit passes it; the survey does not): the shadow model of the *full* frame, as the acquisition
         cached it. It is cropped to the ROI and used by the stage instead of a new detection, which is skipped
         for the `original` stage. If it is not for a frame of this size it is ignored and the stage detects.
+
+        `image_array` / `image_header` / `input_name` -- the **array route** (design §3.1): solve a frame already in
+        memory, so no full-frame FITS is read from disk or moved to the share. The in-house guider passes the current
+        guide frame this way for its validation solve. The array is the full frame the path form would have held (whole
+        and in the detector's binning: the solver downsamples it as always, or, with the `selective` stage, selects on
+        it and writes only the xylist). `image_header` carries the few keys the downsampled FITS and the source
+        selection read (saturation); an empty `fits.Header` is accepted and the selection then falls back as it does for
+        a header without `SATURATE`. `input_name` names the artifacts in place of a file stem. The caller **must keep
+        the array valid until the call returns** (the ZWO buffer is reused by the next exposure), and **must pass
+        `artifacts_dir`**: there is no input file whose folder the artifacts could follow. The path form is unchanged
+        and stays the only route for the PHD2 stack, which has no in-memory frame.
         """
 
         self.unit: Unit | None = unit
@@ -147,12 +163,20 @@ class MastrometryDotNet(SolverInterface):
         #: `solve_field` (every attempt). The caller adds up the rest: it times the call as a whole.
         self.timings: dict[str, float] = {}
 
-        if full_frame_input_image_path is None:  # noqa: SIM102
-            if settings is not None:
-                assert settings.image_path is not None, f"{function_name()}: settings.image_path is None"
-                full_frame_input_image_path = settings.image_path
+        in_memory = image_array is not None
+        if in_memory:
+            # The array route (design §3.1): no input file. The artifacts take their name from `input_name`
+            # and go to `artifacts_dir`, since there is no input frame whose folder they could follow.
+            assert artifacts_dir is not None, f"{function_name()}: the array route requires artifacts_dir"
+            frame_name = f"{input_name or 'in-memory'}.fits"
+        else:
+            if full_frame_input_image_path is None:  # noqa: SIM102
+                if settings is not None:
+                    assert settings.image_path is not None, f"{function_name()}: settings.image_path is None"
+                    full_frame_input_image_path = settings.image_path
 
-        assert full_frame_input_image_path is not None, f"{function_name()}: full_frame_input_image_path is None"
+            assert full_frame_input_image_path is not None, f"{function_name()}: full_frame_input_image_path is None"
+            frame_name = Path(full_frame_input_image_path).name
 
         #
         # A temporary folder is created on the RAM disk for the solving process, and deleted afterwards.
@@ -170,7 +194,7 @@ class MastrometryDotNet(SolverInterface):
 
         # From the stem, not by editing the name: an input that is not *.fits (PHD2's
         # sav*.tmp guide frames) would otherwise give both artifacts the same path.
-        artifact_stem = f"{Path(full_frame_input_image_path).stem},solver={self.name}"
+        artifact_stem = f"{Path(frame_name).stem},solver={self.name}"
         new_fits_path = win_tmp_dir / f"{artifact_stem}.fits"
         result_file = win_tmp_dir / f"{artifact_stem}-result.txt"
 
@@ -186,12 +210,15 @@ class MastrometryDotNet(SolverInterface):
                 fibre_xy,
                 shadow,
                 artifacts_dir,
+                frame_name,
+                image_array,
+                image_header,
             )
         finally:
             # The solved frame (it carries the WCS -- MAST_unit#27) and the solver's own
             # output are saved beside the frame they came from, then follow it to the shared
             # area. In `finally`, so a solve or read-back that raises still removes the scratch.
-            downsampled = downsampled_frame_path(win_tmp_dir, full_frame_input_image_path)
+            downsampled = downsampled_frame_path(win_tmp_dir, frame_name)
             if artifacts_dir is not None:
                 stem = new_fits_path.stem
                 self._run_logged(
@@ -217,18 +244,36 @@ class MastrometryDotNet(SolverInterface):
                     ),
                 ).start()
 
+    @contextmanager
+    def _open_frame(self, path: str | None, image_array: np.ndarray | None, image_header: fits.Header | None):
+        """Yield ``(header, data)`` for `_solve_in`, from either the in-memory frame (the array route,
+        design §3.1) or the FITS file (the PHD2/path route).
+
+        For the array a `fits.Header` only carries the few keys the downsampled FITS and the source
+        selection read (saturation); an empty one is accepted. The array is not copied: the caller must
+        keep it valid for the length of the solve (the ZWO buffer is reused by the next exposure)."""
+        if image_array is not None:
+            yield (image_header if image_header is not None else fits.Header()), image_array
+        else:
+            assert path is not None, f"{function_name()}: no frame path and no in-memory array"
+            with fits.open(path) as hdul:
+                yield hdul[0].header, hdul[0].data  # type: ignore
+
     def _solve_in(  # noqa: C901
         self,
         win_tmp_dir: Path,
         new_fits_path: Path,
         result_file: Path,
         phase: Const.SolvingPhase,
-        full_frame_input_image_path: str,
+        full_frame_input_image_path: str | None,
         target: Coord | None,
         source_selection: SourceSelectionSettings | None = None,
         fibre_xy: tuple[int, int] | None = None,
         shadow: ShadowModel | None = None,
         artifacts_dir: Path | None = None,
+        frame_name: str = "in-memory.fits",
+        image_array: np.ndarray | None = None,
+        image_header: fits.Header | None = None,
     ) -> SolvingResult | None:
         unit = self.unit
 
@@ -241,13 +286,11 @@ class MastrometryDotNet(SolverInterface):
         env["PATH"] = r"C:\cygwin64\bin" + os.pathsep + "/usr/lib/lapack" + os.pathsep + env.get("PATH", "")
 
         #
-        # Read the full frame FITS file we got from te imager
-        # We don't really know that the input image is full frame and unbinned, but we assume it is.
+        # The full frame we got from the imager: read from the FITS file (the path route), or taken straight
+        # from memory (the array route, design §3.1). Either way we don't really know that the input image is
+        # full frame and unbinned, but we assume it is.
         #
-        with fits.open(full_frame_input_image_path) as hdul:
-            header = hdul[0].header  # type: ignore
-            data = hdul[0].data  # type: ignore
-
+        with self._open_frame(full_frame_input_image_path, image_array, image_header) as (header, data):
             # Get image dimensions and data type from header
             height, width = data.shape
             dtype = data.dtype
@@ -431,8 +474,7 @@ class MastrometryDotNet(SolverInterface):
                 header["ROI_H"] = (imager_roi.height, "Height of ROI in original image")
 
             # Save downsampled image to temporary directory
-            assert full_frame_input_image_path is not None
-            downsampled_image_path = downsampled_frame_path(win_tmp_dir, full_frame_input_image_path)
+            downsampled_image_path = downsampled_frame_path(win_tmp_dir, frame_name)
             fits.writeto(downsampled_image_path, downsampled, header, overwrite=True)
             logger.info(f"{function_name()}: Saved downsampled image to '{downsampled_image_path}'")
 
