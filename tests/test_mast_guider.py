@@ -38,7 +38,11 @@ def _frame(shape, stars, *, seed: int, peak: float = 4000.0, sky: float = 200.0,
 
 def _grid(shape, n_side: int = 7, margin: int = 250) -> list[tuple[float, float]]:
     ny, nx = shape
-    return [(float(x), float(y)) for x in np.linspace(margin, nx - margin, n_side) for y in np.linspace(margin, ny - margin, n_side)]
+    return [
+        (float(x), float(y))
+        for x in np.linspace(margin, nx - margin, n_side)
+        for y in np.linspace(margin, ny - margin, n_side)
+    ]
 
 
 def _params() -> SelectionParams:

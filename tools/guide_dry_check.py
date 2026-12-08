@@ -94,7 +94,12 @@ def main(argv: list[str]) -> int:
     with GuideLog(
         args.out,
         args.session,
-        config={"source": args.frames_dir, "scale_arcsec_per_px": args.scale, "frames": len(paths), "mode": "dry-check (cycles only)"},
+        config={
+            "source": args.frames_dir,
+            "scale_arcsec_per_px": args.scale,
+            "frames": len(paths),
+            "mode": "dry-check (cycles only)",
+        },
         guide_stars={"n": rs.n},
     ) as log:
         for i, p in enumerate(paths[1:], start=1):
@@ -110,7 +115,9 @@ def main(argv: list[str]) -> int:
                 n_used=(m.n_used if m is not None else None),
             )
             counts[result.decision] = counts.get(result.decision, 0) + 1
-            dxy = f"dx={m.dx:+6.2f} dy={m.dy:+6.2f} scatter={result.scatter_px:.2f} n={m.n_used}" if m else "(no measurement)"
+            dxy = (
+                f"dx={m.dx:+6.2f} dy={m.dy:+6.2f} scatter={result.scatter_px:.2f} n={m.n_used}" if m else "(no measurement)"
+            )
             print(f"  {i:03d} {os.path.basename(p):52s} {result.decision:12s} {dxy}")
         log.end(reason="dry-check complete")
 

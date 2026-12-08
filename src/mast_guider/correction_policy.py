@@ -55,9 +55,7 @@ class CorrectionPolicy:
 
     def __post_init__(self) -> None:
         self._ra = _Axis(self.aggressiveness_ra, self.hysteresis_ra, self.min_move_ra_arcsec, self.max_correction_arcsec)
-        self._dec = _Axis(
-            self.aggressiveness_dec, self.hysteresis_dec, self.min_move_dec_arcsec, self.max_correction_arcsec
-        )
+        self._dec = _Axis(self.aggressiveness_dec, self.hysteresis_dec, self.min_move_dec_arcsec, self.max_correction_arcsec)
 
     def update(self, error_ra_arcsec: float, error_dec_arcsec: float) -> tuple[float, float] | None:
         """The correction ``(ra, dec)`` in arcsec to send, or ``None`` when both axes are in the

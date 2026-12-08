@@ -60,8 +60,12 @@ class SimField:
         self.i += 1
         offsets = np.tile([self.res[0], self.res[1]], (n, 1))
         return Measurement(
-            dx=self.res[0], dy=self.res[1], error_px=(0.05, 0.05),
-            scatter_px=sc, offsets=offsets, used=np.ones(n, bool),
+            dx=self.res[0],
+            dy=self.res[1],
+            error_px=(0.05, 0.05),
+            scatter_px=sc,
+            offsets=offsets,
+            used=np.ones(n, bool),
         )
 
     def apply(self, correction_arcsec: tuple[float, float]) -> None:
@@ -122,8 +126,10 @@ def main(argv: list[str]) -> int:
         args.out,
         session,
         config={
-            "source": args.open_loop_log, "scale_arcsec_per_px": scale,
-            "mode": "closed-loop sim (guided)", "max_scatter_px": args.max_scatter,
+            "source": args.open_loop_log,
+            "scale_arcsec_per_px": scale,
+            "mode": "closed-loop sim (guided)",
+            "max_scatter_px": args.max_scatter,
         },
         guide_stars=(begin or {}).get("guide_stars"),
     ) as log:
