@@ -28,12 +28,21 @@ TOL = 2.0  # guiding tolerance, arcsec
 class _Solution:
     """The `SolvingSolution` fields PixelToSky.from_solution reads."""
 
-    def __init__(self, cd=UNROTATED, ra_deg=LOCK[0], dec_deg=LOCK[1], matched_stars=50, pixel_scale=PIXSCALE_BINNED):
+    def __init__(
+        self,
+        cd=UNROTATED,
+        ra_deg=LOCK[0],
+        dec_deg=LOCK[1],
+        matched_stars=50,
+        pixel_scale=PIXSCALE_BINNED,
+        rotation_angle_degs=0.0,
+    ):
         self.ra_rads = math.radians(ra_deg)
         self.dec_rads = math.radians(dec_deg)
         self.cd1_1, self.cd1_2, self.cd2_1, self.cd2_2 = cd
         self.matched_stars = matched_stars
         self.pixel_scale = pixel_scale
+        self.rotation_angle_degs = rotation_angle_degs
 
 
 def _validator(**kw) -> GuideValidator:
@@ -134,6 +143,31 @@ def test_an_oversized_reference_shift_is_not_applied():
     assert "max_shift_arcsec" in (r.reason or "")
     assert r.shift_px is None
     assert v.consecutive_failures == 0  # a capped shift is reported, not counted as a bad solve
+
+
+def test_scale_off_the_reference_is_a_skip():
+    v = _validator(expected_pixel_scale=PIXSCALE_BINNED, scale_tolerance=0.05)
+    r = v.validate(_Solution(dec_deg=LOCK[1] + 2.5 / 3600.0, pixel_scale=PIXSCALE_BINNED * 1.2))  # 20% > 5%
+    assert r.decision == VALID_SOLVE_FAILED
+    assert "scale" in (r.reason or "")
+    assert v.consecutive_failures == 1
+
+
+def test_rotation_off_the_reference_is_a_skip():
+    v = _validator(expected_rotation_degs=0.0, rotation_tolerance_degs=1.0)
+    r = v.validate(_Solution(dec_deg=LOCK[1] + 2.5 / 3600.0, rotation_angle_degs=5.0))  # 5 deg > 1 deg
+    assert r.decision == VALID_SOLVE_FAILED
+    assert "rotation" in (r.reason or "")
+
+
+def test_scale_and_rotation_within_tolerance_pass_the_gate():
+    v = _validator(
+        expected_pixel_scale=PIXSCALE_BINNED,
+        scale_tolerance=0.05,
+        expected_rotation_degs=0.0,
+        rotation_tolerance_degs=1.0,
+    )
+    assert v.validate(_dec_offset_solution(2.5)).decision == VALID_SHIFT  # scale exact, rotation 0
 
 
 def test_single_solve_failure_is_skipped():

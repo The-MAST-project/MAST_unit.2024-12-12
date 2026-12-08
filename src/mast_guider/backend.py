@@ -54,17 +54,19 @@ GUIDE_BINNING = 2
 #: The ASI full-well in the RAW16 container: the saturation level for the reference star selection,
 #: which has no FITS header to read SATURATE from.
 FULL_SCALE_ADU = 65535.0
-#: How often the loop runs an inline validation solve (design §3.3, "once a minute"). Time-based, so
-#: it is independent of the cadence; a validation round pauses guiding for one solve, which is benign.
+# The live values come from `guiding.validation` (MAST_common `ValidationConfig`); these module constants
+# are the identical defaults, used as a fallback when an older `common` clone has no `validation` field
+# (the flat-layout 'consumer ahead of common' case). Keep the two in step.
+#: How often the loop runs an inline validation solve (design §3.3, "once a minute"). Time-based, so it is
+#: independent of the cadence; the synchronous solve extends one cycle by ~1.5 s, which is benign.
 VALIDATION_INTERVAL_SECONDS = 60.0
-#: CPU-seconds budget for a validation solve-field attempt. A clean field solves in well under a second
-#: (~0.65 s on mast08); this caps a pathological field so it cannot stall the synchronous guide loop --
-#: a solve over budget is a failed validation, which the loop skips. Small because validation is frequent
-#: and best-effort, unlike an acquisition solve (which keeps the 30 s default).
+#: CPU-seconds budget for a validation solve-field attempt. A clean field solves in ~0.65 s (mast08); this
+#: caps a pathological field so it cannot stall the synchronous guide loop -- a solve over budget is a
+#: failed validation, which the loop skips. Small because validation is frequent and best-effort, unlike
+#: an acquisition solve (30 s).
 VALIDATION_SOLVE_CPU_SECONDS = 8
-#: Validation gates (design §3.3), provisional defaults pending the config surface: a solve with fewer
-#: matched stars is not trusted (our mirror-in solves match 37-42), and a reference shift larger than this
-#: is not applied (the guiding tolerance is ~1-2").
+#: Validation gates (design §3.3): a solve with fewer matched stars is not trusted (our mirror-in solves
+#: match 37-42), and a reference shift larger than this is not applied (the guiding tolerance is ~1-2").
 VALIDATION_MIN_MATCHED_STARS = 8
 VALIDATION_MAX_SHIFT_ARCSEC = 10.0
 #: The fold-mirror stage is not expected to move at all while guiding; a change beyond this (stage units)
@@ -211,17 +213,37 @@ class MastGuider(GuiderInterface):
         radius = getattr(oc, "low_coma_radius", None) if oc else None
         return None if radius is None else float(radius) / GUIDE_BINNING
 
+    def _validation_conf(self):
+        """The ``guiding.validation`` config, read live. ``None`` if an older ``common`` clone has no
+        ``validation`` field (the flat-layout 'consumer ahead of common' case) -- callers fall back to the
+        module defaults then."""
+        return getattr(self.unit.unit_conf.guiding, "validation", None)
+
+    def _reference_scale_rotation(self) -> tuple[float | None, float | None]:
+        """The reused spec-mirror-in solve's plate scale and rotation, the reference the validation solve's
+        scale/rotation gate compares against. ``(None, None)`` if there is no solve to read them from."""
+        result = getattr(self.unit.required_solver, "latest_result", None)
+        solution = getattr(result, "solution", None) if result is not None else None
+        return (getattr(solution, "pixel_scale", None), getattr(solution, "rotation_angle_degs", None))
+
     def _setup_validation(self, pixel_to_sky: PixelToSky) -> None:
         """Build the inline validator (design §3.3) and stash what a validation solve needs: the
         acquisition target (the solve's hint) and a folder for its frames. The tolerance is the
         guiding box's radius (quadrature of the per-axis tolerances)."""
         conf = self.unit.unit_conf.guiding
         tolerance_arcsec = float((conf.tolerance.ra_arcsec**2 + conf.tolerance.dec_arcsec**2) ** 0.5)
+        v = self._validation_conf()
+        scale, rotation = self._reference_scale_rotation()  # the reused solve's, for the scale/rotation gate
         self._validator = GuideValidator(
             pixel_to_sky,
             tolerance_arcsec,
-            min_matched_stars=VALIDATION_MIN_MATCHED_STARS,
-            max_shift_arcsec=VALIDATION_MAX_SHIFT_ARCSEC,
+            min_matched_stars=v.min_matched_stars if v else VALIDATION_MIN_MATCHED_STARS,
+            max_shift_arcsec=v.max_shift_arcsec if v else VALIDATION_MAX_SHIFT_ARCSEC,
+            scale_tolerance=v.scale_tolerance if v else None,
+            rotation_tolerance_degs=v.rotation_tolerance_degs if v else None,
+            max_residual_arcsec=v.max_residual_arcsec if v else None,
+            expected_pixel_scale=scale,
+            expected_rotation_degs=rotation,
         )
         acquisition = self.unit.acquirer.latest_acquisition
         self._target = Coord(
@@ -255,13 +277,15 @@ class MastGuider(GuiderInterface):
     # --- inline validation (design §3.3) ---------------------------------------------------------
 
     def _maybe_validate(self) -> None:
-        """Every `VALIDATION_INTERVAL_SECONDS`, solve the loop's *current* frame and act on the verdict.
+        """Every ``validation.interval_seconds``, solve the loop's *current* frame and act on the verdict.
         The frame is the one the guide step just captured (reused in memory, no exposure of its own), so
-        the solve costs only its own ~1.3 s. Never raises: a validation failure must not end the session."""
+        the solve costs only ~1.5 s. Never raises: a validation failure must not end the session."""
         if self._validator is None or self._last_frame is None:
             return
+        v = self._validation_conf()
+        interval = v.interval_seconds if v else VALIDATION_INTERVAL_SECONDS
         now = time.monotonic()
-        if now - self._last_validation < VALIDATION_INTERVAL_SECONDS:
+        if now - self._last_validation < interval:
             return
         self._last_validation = now
         self._check_shadow_stage()
@@ -334,7 +358,7 @@ class MastGuider(GuiderInterface):
                 shadow=self._shadow,
                 artifacts_dir=Path(self._validation_folder) if self._validation_folder else None,
                 input_name=name,
-                cpu_limit_seconds=VALIDATION_SOLVE_CPU_SECONDS,
+                cpu_limit_seconds=(v.solve_cpu_seconds if (v := self._validation_conf()) else VALIDATION_SOLVE_CPU_SECONDS),
             )
         finally:
             self.unit.end_activity(UnitActivities.Solving)
