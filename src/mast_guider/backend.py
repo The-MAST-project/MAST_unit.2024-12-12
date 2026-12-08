@@ -35,6 +35,7 @@ from common.interfaces.guiding import GuiderInterface
 from common.mast_logging import get_logger, observing_night
 from common.paths import PathMaker
 from common.utils import Coord, boxed_log, function_name
+from imaging.mirror_shadow import detect_mirror_shadow
 from solvers.source_selection import SelectionParams
 
 from .core import MastGuiderCore, NoMeasurementError
@@ -157,9 +158,25 @@ class MastGuider(GuiderInterface):
         return (float(fx) / GUIDE_BINNING, float(fy) / GUIDE_BINNING)
 
     def _acquire_reference(self, core: MastGuiderCore, fibre: tuple[float, float]):
-        """Capture one binning-2 full frame and choose the fixed guide-star set around the fibre."""
+        """Capture one binning-2 full frame and choose the fixed guide-star set around the fibre.
+
+        The reference is the spec-mirror-in frame, so the fold-mirror shadow is present: detect it and
+        hand it to the selection, which excludes the band and draws the guide stars from both sides of
+        it (§11.4). The coma preference starts at the calibrated low-coma radius when one exists; `None`
+        lets the selection fall back to its geometric radius.
+        """
         frame = self._capture()
-        return core.reference(frame, optical_center=fibre, low_coma_radius=None)
+        shadow = detect_mirror_shadow(frame)
+        return core.reference(frame, shadow=shadow, optical_center=fibre, low_coma_radius=self._low_coma_radius_binned())
+
+    def _low_coma_radius_binned(self) -> float | None:
+        """The in-lab optical-centre calibration's low-coma radius, scaled to the binning-2 grid the
+        guider works on; `None` when there is no calibration (the selection then uses a geometric radius)."""
+        cal = getattr(self.unit.unit_conf, "calibration", None)
+        products = getattr(cal, "products", None) if cal else None
+        oc = getattr(products, "optical_center", None) if products else None
+        radius = getattr(oc, "low_coma_radius", None) if oc else None
+        return None if radius is None else float(radius) / GUIDE_BINNING
 
     def _setup_validation(self, pixel_to_sky: PixelToSky) -> None:
         """Build the inline validator (design §3.3) and stash what a validation solve needs: the
@@ -221,7 +238,7 @@ class MastGuider(GuiderInterface):
             dx, dy = result.shift_px
             self._core.shift_reference(dx, dy)
             self._cycle.note_reference_shift(dx, dy)
-            logger.info(f"validation: reference shifted by ({dx:.2f}, {dy:.2f}) px (error {result.error_arcsec:.2f}\")")
+            logger.info(f'validation: reference shifted by ({dx:.2f}, {dy:.2f}) px (error {result.error_arcsec:.2f}")')
             if self._guide_log is not None:
                 self._guide_log.event(REFERENCE_SHIFT, shift_px=[dx, dy], error_arcsec=result.error_arcsec)
         elif result.decision == VALID_ALERT:
