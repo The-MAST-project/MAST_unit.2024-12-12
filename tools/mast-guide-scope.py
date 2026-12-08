@@ -19,6 +19,7 @@ Headless check: python guide_log_viewer.py --check [ROOT]
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
@@ -121,7 +122,7 @@ def _bars(t: list[float], values: list[float]) -> tuple[list[float], list[float]
     n = len(t)
     widths = [(t[i + 1] - t[i]) if i + 1 < n else (t[i] - t[i - 1] if i > 0 else 1.0) for i in range(n)]
     xs, hs, ws = [], [], []
-    for x, w, v in zip(t, widths, values):
+    for x, w, v in zip(t, widths, values, strict=False):
         if not math.isnan(v):
             xs.append(x)
             hs.append(v)
@@ -265,7 +266,7 @@ class SessionData:
 
     @property
     def rms(self) -> float | None:
-        pts = [(x, y) for x, y in zip(self.dx, self.dy) if not math.isnan(x) and not math.isnan(y)]
+        pts = [(x, y) for x, y in zip(self.dx, self.dy, strict=False) if not math.isnan(x) and not math.isnan(y)]
         if not pts:
             return None
         return math.sqrt(sum(x * x + y * y for x, y in pts) / len(pts))
@@ -301,21 +302,21 @@ def render_plots(ax_drift, ax_quality, ax_bull, data: SessionData) -> None:
     ax_drift.grid(True, alpha=0.2)
     # scatter (px) + |error| (arcsec) as lines; RA/Dec corrections as bars.
     ax_quality.plot(data.t, data.scatter, label="scatter (px)", color="#9b59b6", lw=1)
-    ax_quality.plot(data.t, data.err, label="|error| (\")", color="#1abc9c", lw=1)
+    ax_quality.plot(data.t, data.err, label='|error| (")', color="#1abc9c", lw=1)
     # Each correction is a bar as wide as its cycle's time extent and as high as the signed command,
     # from a zero baseline; only frames that corrected carry a bar (no connecting line).
     ax_quality.axhline(0, color="#555", lw=0.6)
     rx, rh, rw = _bars(data.t, data.corr_ra)
     dx_, dh, dw = _bars(data.t, data.corr_dec)
-    ax_quality.bar(rx, rh, width=rw, align="edge", color="#3498db", alpha=0.6, label="RA corr (\")")
-    ax_quality.bar(dx_, dh, width=dw, align="edge", color="#e84393", alpha=0.6, label="Dec corr (\")")
-    ax_quality.set_ylabel("scatter (px) · err (\") · corr bars (\")")
+    ax_quality.bar(rx, rh, width=rw, align="edge", color="#3498db", alpha=0.6, label='RA corr (")')
+    ax_quality.bar(dx_, dh, width=dw, align="edge", color="#e84393", alpha=0.6, label='Dec corr (")')
+    ax_quality.set_ylabel('scatter (px) · err (") · corr bars (")')
     ax_quality.set_xlabel(data.x_label)
     ax_quality.legend(loc="upper right", fontsize=8)
     ax_quality.grid(True, alpha=0.2)
     # event markers on both time axes
     for ax in (ax_drift, ax_quality):
-        for et, ek in zip(data.event_t, data.event_kind):
+        for et, ek in zip(data.event_t, data.event_kind, strict=False):
             ax.axvline(et, color=EVENT_COLOURS.get(ek, "#777"), lw=0.8, ls="--", alpha=0.7)
     # bullseye
     cols = [DECISION_COLOURS.get(d, DECISION_DEFAULT) for d in data.decision]
@@ -357,14 +358,16 @@ def run_check(root: str | None) -> int:
             fig = Figure()
             render_plots(fig.add_subplot(3, 1, 1), fig.add_subplot(3, 1, 2), fig.add_subplot(3, 1, 3), data)
             fig.canvas.draw()
-            print(f"render OK: {Path(first_path).name} ({len(data.t)} cycles, "
-                  f"{sum(1 for v in data.corr_ra if not math.isnan(v))} RA / "
-                  f"{sum(1 for v in data.corr_dec if not math.isnan(v))} Dec correction bars)")
+            print(
+                f"render OK: {Path(first_path).name} ({len(data.t)} cycles, "
+                f"{sum(1 for v in data.corr_ra if not math.isnan(v))} RA / "
+                f"{sum(1 for v in data.corr_dec if not math.isnan(v))} Dec correction bars)"
+            )
     return 0
 
 
 # ---- GUI -----------------------------------------------------------------------------------------
-def launch_gui(selftest: bool = False) -> None:
+def launch_gui(selftest: bool = False) -> None:  # noqa: C901 -- a GUI wiring function, not worth splitting
     import tkinter as tk
     from tkinter import filedialog
 
@@ -375,7 +378,7 @@ def launch_gui(selftest: bool = False) -> None:
     )
     from matplotlib.figure import Figure
 
-    DEFAULT_ROOT = _default_root()
+    DEFAULT_ROOT = _default_root()  # noqa: N806 -- a viewer default, read as a constant
 
     app = tb.Window(title="mast-guide-scope", themename="darkly", size=(1280, 820))
 
@@ -404,7 +407,9 @@ def launch_gui(selftest: bool = False) -> None:
     tb.Separator(left).pack(fill="x", pady=4)
     live_row = tb.Frame(left)
     live_row.pack(fill="x")
-    tb.Button(live_row, text="Tail a live log…", bootstyle="warning-outline", command=lambda: _open_live()).pack(side="left", fill="x", expand=True)
+    tb.Button(live_row, text="Tail a live log…", bootstyle="warning-outline", command=lambda: _open_live()).pack(
+        side="left", fill="x", expand=True
+    )
     live_lbl = tb.Label(left, text="", bootstyle="warning")
     live_lbl.pack(anchor="w", pady=(2, 0))
 
@@ -517,7 +522,9 @@ def launch_gui(selftest: bool = False) -> None:
         status.config(
             text=f"[{src}] {Path(state['path']).name if state['path'] else ''}  "
             f"cycles={len(data.t)}  events={len(data.events)}  "
-            f"RMS={rms:.3f} px" if rms is not None else f"[{src}] {len(data.t)} cycles"
+            f"RMS={rms:.3f} px"
+            if rms is not None
+            else f"[{src}] {len(data.t)} cycles"
         )
 
     def _draw_plots(data: SessionData) -> None:
@@ -587,10 +594,8 @@ def main(argv: list[str]) -> int:
     except BaseException:
         import traceback
 
-        try:
+        with contextlib.suppress(OSError):
             Path(__file__).with_name("viewer-error.log").write_text(traceback.format_exc(), encoding="utf-8")
-        except OSError:
-            pass
         raise
     return 0
 

@@ -34,7 +34,9 @@ def test_dead_band_is_per_axis():
 
 
 def test_clamp_caps_a_single_correction():
-    p = CorrectionPolicy(aggressiveness_ra=1.0, aggressiveness_dec=1.0, hysteresis_ra=0.0, hysteresis_dec=0.0, max_correction_arcsec=2.0)
+    p = CorrectionPolicy(
+        aggressiveness_ra=1.0, aggressiveness_dec=1.0, hysteresis_ra=0.0, hysteresis_dec=0.0, max_correction_arcsec=2.0
+    )
     out = p.update(100.0, -100.0)
     assert out == (2.0, -2.0)
 

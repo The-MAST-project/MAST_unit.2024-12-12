@@ -7,16 +7,18 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from mast_guider.core import Measurement, NoMeasurementError
 from mast_guider.correction_policy import CorrectionPolicy
 from mast_guider.guide_cycle import APPLIED, DEADBAND, HELD_SCATTER, STAR_LOST, GuideCycle
-from mast_guider.core import Measurement, NoMeasurementError
 
 ARCSEC_PER_PX = 0.5232  # binned pixel scale, for the fakes
 
 
 def _measurement(dx, dy, *, scatter=0.2, n=12) -> Measurement:
     offsets = np.tile([float(dx), float(dy)], (n, 1))
-    return Measurement(dx=float(dx), dy=float(dy), error_px=(0.05, 0.05), scatter_px=float(scatter), offsets=offsets, used=np.ones(n, bool))
+    return Measurement(
+        dx=float(dx), dy=float(dy), error_px=(0.05, 0.05), scatter_px=float(scatter), offsets=offsets, used=np.ones(n, bool)
+    )
 
 
 class _FakeP2S:
@@ -51,7 +53,9 @@ def _policy(**kw):
 
 def test_applied_sends_a_same_sign_correction():
     g = _ScriptedGuider([_measurement(5.0, -3.0)])
-    gc = GuideCycle(g, _FakeP2S(), _policy(aggressiveness_ra=0.7, aggressiveness_dec=0.7, hysteresis_ra=0.0, hysteresis_dec=0.0))
+    gc = GuideCycle(
+        g, _FakeP2S(), _policy(aggressiveness_ra=0.7, aggressiveness_dec=0.7, hysteresis_ra=0.0, hysteresis_dec=0.0)
+    )
     r = gc.cycle(None)
     assert r.decision == APPLIED
     assert r.error_arcsec[0] == pytest.approx(5.0 * ARCSEC_PER_PX)
@@ -61,7 +65,9 @@ def test_applied_sends_a_same_sign_correction():
 
 def test_small_drift_falls_in_the_dead_band():
     g = _ScriptedGuider([_measurement(0.1, 0.1)])
-    gc = GuideCycle(g, _FakeP2S(), _policy(min_move_ra_arcsec=0.5, min_move_dec_arcsec=0.5, hysteresis_ra=0.0, hysteresis_dec=0.0))
+    gc = GuideCycle(
+        g, _FakeP2S(), _policy(min_move_ra_arcsec=0.5, min_move_dec_arcsec=0.5, hysteresis_ra=0.0, hysteresis_dec=0.0)
+    )
     r = gc.cycle(None)
     assert r.decision == DEADBAND
     assert r.correction_arcsec is None
@@ -129,7 +135,9 @@ class _FakeSky:
 
 def test_closed_loop_converges():
     sky = _FakeSky([30.0, -20.0])
-    gc = GuideCycle(sky, _FakeP2S(), _policy(aggressiveness_ra=0.7, aggressiveness_dec=0.7, hysteresis_ra=0.1, hysteresis_dec=0.1))
+    gc = GuideCycle(
+        sky, _FakeP2S(), _policy(aggressiveness_ra=0.7, aggressiveness_dec=0.7, hysteresis_ra=0.1, hysteresis_dec=0.1)
+    )
     for _ in range(60):
         result = gc.cycle(None)
         if result.decision == APPLIED:

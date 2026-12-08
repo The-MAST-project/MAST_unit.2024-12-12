@@ -18,8 +18,9 @@ img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
 d = ImageDraw.Draw(img)
 
 # --- instrument body (the scope's front panel) ---
-d.rounded_rectangle([pxv(14), pxv(30), pxv(242), pxv(226)], radius=pxv(24),
-                    fill=(40, 52, 60, 255), outline=(96, 116, 128, 255), width=pxv(5))
+d.rounded_rectangle(
+    [pxv(14), pxv(30), pxv(242), pxv(226)], radius=pxv(24), fill=(40, 52, 60, 255), outline=(96, 116, 128, 255), width=pxv(5)
+)
 
 # --- screen (CRT) ---
 sx0, sy0, sx1, sy1 = pxv(32), pxv(48), pxv(224), pxv(166)
@@ -50,13 +51,21 @@ for frac in (0.35, 0.6, 0.85):
     r = R * frac
     t = pxv(4)
     for ax, ay in ((0, -r), (0, r), (-r, 0), (r, 0)):
-        d.line([(cx + ax - (t if ay else 0), cy + ay - (t if ax else 0)),
-                (cx + ax + (t if ay else 0), cy + ay + (t if ax else 0))], fill=ret, width=pxv(2))
+        d.line(
+            [
+                (cx + ax - (t if ay else 0), cy + ay - (t if ax else 0)),
+                (cx + ax + (t if ay else 0), cy + ay + (t if ax else 0)),
+            ],
+            fill=ret,
+            width=pxv(2),
+        )
 d.ellipse([cx - pxv(4), cy - pxv(4), cx + pxv(4), cy + pxv(4)], fill=(235, 70, 70, 255))
 
 # --- knobs along the panel foot ---
 for kx in (pxv(74), pxv(128), pxv(182)):
-    d.ellipse([kx - pxv(15), pxv(188), kx + pxv(15), pxv(218)], fill=(26, 34, 40, 255), outline=(96, 116, 128, 255), width=pxv(3))
+    d.ellipse(
+        [kx - pxv(15), pxv(188), kx + pxv(15), pxv(218)], fill=(26, 34, 40, 255), outline=(96, 116, 128, 255), width=pxv(3)
+    )
     d.line([(kx, pxv(194)), (kx, pxv(202))], fill=(190, 200, 210, 255), width=pxv(2))
 
 base = img.resize((256, 256), Image.LANCZOS)
