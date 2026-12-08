@@ -152,8 +152,18 @@ class Solver(SolverInterface):
 
             if getattr(self._backend, "selects_sources", False):
                 shadow = self._shadow_for(imager_settings.image_path, phase)
-                selecting: Any = self._backend  # MastrometryDotNet: SolverInterface.solve has no `shadow` keyword
-                return selecting.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase, shadow=shadow)
+                selecting: Any = self._backend  # MastrometryDotNet: SolverInterface.solve has no `shadow`/`input_binning`
+                # The frame was captured at `imager_settings.binning` (2 for the ZWO/mast stack, where the
+                # acquisition images full-frame binned 2 so its solve lands on the guider's grid). Tell the
+                # solver, or it downsamples the already-binned frame a second time and the scale no longer fits.
+                return selecting.solve(
+                    unit=self.unit,
+                    settings=imager_settings,
+                    target=target,
+                    phase=phase,
+                    shadow=shadow,
+                    input_binning=imager_settings.binning,
+                )
             return self._backend.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase)
 
     def solve_in_memory(
