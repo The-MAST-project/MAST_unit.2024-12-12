@@ -77,6 +77,10 @@ class MastGuider(GuiderInterface):
         self._target: Coord | None = None
         self._validation_folder: str | None = None
         self._last_validation: float = 0.0
+        #: the fold-mirror shadow detected once at the reference (design §3.3), reused by every validation solve.
+        self._shadow = None
+        #: the loop's current in-memory frame, handed to the validation solve so it takes no exposure of its own.
+        self._last_frame = None
 
     # --- GuiderInterface -------------------------------------------------------------------------
 
@@ -157,6 +161,16 @@ class MastGuider(GuiderInterface):
             raise RuntimeError(f"no configured fibre pixel for {self.unit.fcu_version} (fiber_x/fiber_y)")
         return (float(fx) / GUIDE_BINNING, float(fy) / GUIDE_BINNING)
 
+    def _fibre_pixel_full(self) -> tuple[int, int]:
+        """The fibre pixel in full-frame UNBINNED pixels (the configured `fiber_x/fiber_y`), for the
+        solver's `fibre_xy` -> CRPIX: the solver divides it down to the solve grid itself."""
+        conf = self.unit.unit_conf.guiding
+        cfg = conf.rois[self.unit.fcu_version]
+        fx, fy = getattr(cfg, "fiber_x", None), getattr(cfg, "fiber_y", None)
+        if fx is None or fy is None:
+            raise RuntimeError(f"no configured fibre pixel for {self.unit.fcu_version} (fiber_x/fiber_y)")
+        return (int(fx), int(fy))
+
     def _acquire_reference(self, core: MastGuiderCore, fibre: tuple[float, float]):
         """Capture one binning-2 full frame and choose the fixed guide-star set around the fibre.
 
@@ -167,6 +181,7 @@ class MastGuider(GuiderInterface):
         """
         frame = self._capture()
         shadow = detect_mirror_shadow(frame)
+        self._shadow = shadow  # detected once here (fold mirror at SPEC); reused by every validation solve (§3.3)
         return core.reference(frame, shadow=shadow, optical_center=fibre, low_coma_radius=self._low_coma_radius_binned())
 
     def _low_coma_radius_binned(self) -> float | None:
@@ -199,6 +214,7 @@ class MastGuider(GuiderInterface):
         skipped -- it must not end the session."""
         try:
             frame = self._capture()
+            self._last_frame = frame  # the validation solve reuses this exact frame (§3.3): no exposure of its own
             result = self._cycle.cycle(frame)
             if result.decision == APPLIED and result.correction_arcsec is not None:
                 corrector.apply(result.correction_arcsec[0], result.correction_arcsec[1])
@@ -215,17 +231,17 @@ class MastGuider(GuiderInterface):
     # --- inline validation (design §3.3) ---------------------------------------------------------
 
     def _maybe_validate(self) -> None:
-        """Every `VALIDATION_INTERVAL_SECONDS`, solve the current pointing and act on the verdict. The
-        solve is its own exposure (through the unit solver), so guiding pauses for it -- benign once a
-        minute. Never raises: a validation failure must not end the session."""
-        if self._validator is None:
+        """Every `VALIDATION_INTERVAL_SECONDS`, solve the loop's *current* frame and act on the verdict.
+        The frame is the one the guide step just captured (reused in memory, no exposure of its own), so
+        the solve costs only its own ~1.3 s. Never raises: a validation failure must not end the session."""
+        if self._validator is None or self._last_frame is None:
             return
         now = time.monotonic()
         if now - self._last_validation < VALIDATION_INTERVAL_SECONDS:
             return
         self._last_validation = now
         try:
-            solution = self._solve_now()
+            solution = self._solve_now(self._last_frame)
         except Exception:  # noqa: BLE001 -- a solve failure is a failed validation, not a crash
             logger.exception("validation solve failed")
             solution = None
@@ -251,13 +267,27 @@ class MastGuider(GuiderInterface):
                     VALIDATION, result=result.decision, error_arcsec=result.error_arcsec, reason=result.reason
                 )
 
-    def _solve_now(self):
-        """A fresh full-frame binning-2 solve of the current pointing, through the unit solver (which
-        takes its own exposure and sets CRPIX at the fibre). Returns the `SolvingSolution` or None."""
-        settings = self._capture_settings(save=True, base_folder=self._validation_folder)
+    def _solve_now(self, frame):
+        """Solve `frame` -- the loop's current binning-2 frame, already in memory -- through the solver's
+        array route (design §3.1): no separate exposure, no gap in guiding. The frame is the solve grid
+        (`input_binning=GUIDE_BINNING`), CRPIX is the (unbinned) fibre, and the fold-mirror shadow cached
+        at the reference is reused. Returns the `SolvingSolution`, or None on a failed solve."""
+        # No `source_selection` override: the solver uses the unit's `solving.source_selection`, which is
+        # `selective` in production. A pre-binned frame is solvable only through that grid stage, so a unit
+        # configured `original` makes the solver refuse it -- a loud validation failure, not a silent bias.
+        name = f"validation-{datetime.datetime.now(datetime.UTC):%Y%m%dT%H%M%SZ}"
         self.unit.start_activity(UnitActivities.Solving)
         try:
-            result = self.unit.required_solver.solve(settings, self._target, phase="spec")
+            result = self.unit.required_solver.solve_in_memory(
+                frame,
+                self._target,
+                phase="spec",
+                input_binning=GUIDE_BINNING,
+                fibre_xy=self._fibre_pixel_full(),
+                shadow=self._shadow,
+                artifacts_dir=Path(self._validation_folder) if self._validation_folder else None,
+                input_name=name,
+            )
         finally:
             self.unit.end_activity(UnitActivities.Solving)
         if result is None or not getattr(result, "succeeded", False) or getattr(result, "solution", None) is None:
@@ -276,19 +306,17 @@ class MastGuider(GuiderInterface):
             raise RuntimeError("imager returned no image")
         return frame
 
-    def _capture_settings(self, *, save: bool = False, base_folder: str | None = None):
-        """A full-frame, binning-2 exposure at the guiding exposure/gain (fresh each call). ``save``
-        writes it to disk under ``base_folder`` (for the validation solve, which reads from a file);
-        the guide loop leaves it in memory."""
+    def _capture_settings(self):
+        """A full-frame, binning-2 exposure at the guiding exposure/gain (fresh each call). The frame
+        stays in memory -- the loop tracks on it and the validation solve reuses it (design §3.1), so
+        nothing is written to disk here."""
         from common.asi import ASI_294MM_HEIGHT, ASI_294MM_WIDTH  # noqa: PLC0415
         from common.models.statuses import ImagerPixel, ImagerRoi, ImagerSettings  # noqa: PLC0415
 
         conf = self.unit.unit_conf.guiding
         roi = ImagerRoi(x=0, y=0, width=ASI_294MM_WIDTH, height=ASI_294MM_HEIGHT)
         roi._center = ImagerPixel(x=ASI_294MM_WIDTH // 2, y=ASI_294MM_HEIGHT // 2)
-        return ImagerSettings(
-            seconds=conf.exposure, gain=conf.gain, binning=GUIDE_BINNING, roi=roi, save=save, base_folder=base_folder
-        )
+        return ImagerSettings(seconds=conf.exposure, gain=conf.gain, binning=GUIDE_BINNING, roi=roi)
 
     def _hold_cadence(self, start: float, cadence_seconds: int) -> None:
         if not cadence_seconds:
