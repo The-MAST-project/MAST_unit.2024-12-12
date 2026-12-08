@@ -86,17 +86,53 @@ class GuideValidator:
         max_consecutive_failures: int = DEFAULT_MAX_CONSECUTIVE_FAILURES,
         min_matched_stars: int = 0,
         max_shift_arcsec: float | None = None,
+        expected_pixel_scale: float | None = None,
+        expected_rotation_degs: float | None = None,
+        scale_tolerance: float | None = None,
+        rotation_tolerance_degs: float | None = None,
+        max_residual_arcsec: float | None = None,
     ):
         self.pixel_to_sky = pixel_to_sky
         self.tolerance_arcsec = float(tolerance_arcsec)
         self.alert_factor = float(alert_factor)
         self.max_consecutive_failures = int(max_consecutive_failures)
-        #: gates (design §3.3): a solve with fewer matched stars is not trusted; a reference shift larger
-        #: than this is not applied. 0 / None turn a gate off (further gates -- residual, scale/rotation --
-        #: arrive with the config surface).
+        #: gates (design §3.3). Quality gates reject an untrustworthy solve (counted as a failure, so a run
+        #: of them alerts): too few matched stars, or a plate scale / rotation off the reference's. The shift
+        #: gate caps the applied correction. 0 / None turns a gate off; `max_residual_arcsec` stays off until
+        #: the solver reports a residual. `expected_pixel_scale` / `expected_rotation_degs` are the reused
+        #: reference solve's, against which the validation solve is compared.
         self.min_matched_stars = int(min_matched_stars)
         self.max_shift_arcsec = max_shift_arcsec
+        self.expected_pixel_scale = expected_pixel_scale
+        self.expected_rotation_degs = expected_rotation_degs
+        self.scale_tolerance = scale_tolerance
+        self.rotation_tolerance_degs = rotation_tolerance_degs
+        self.max_residual_arcsec = max_residual_arcsec
         self._consecutive_failures = 0
+
+    def _quality_gate(self, solution) -> str | None:
+        """A reason the solve is not trustworthy enough to act on, or None. Reads only fields that may be
+        absent (getattr), so a gate whose datum the solve did not report is simply not applied."""
+        matched = getattr(solution, "matched_stars", None)
+        if self.min_matched_stars and matched is not None and matched < self.min_matched_stars:
+            return f"only {matched} matched stars (< {self.min_matched_stars})"
+        scale = getattr(solution, "pixel_scale", None)
+        if (
+            self.scale_tolerance
+            and self.expected_pixel_scale
+            and scale
+            and abs(scale / self.expected_pixel_scale - 1.0) > self.scale_tolerance
+        ):
+            return f"scale {scale:.4f} off reference {self.expected_pixel_scale:.4f} by > {self.scale_tolerance:.0%}"
+        rot = getattr(solution, "rotation_angle_degs", None)
+        if self.rotation_tolerance_degs is not None and self.expected_rotation_degs is not None and rot is not None:
+            delta = abs((rot - self.expected_rotation_degs + 180.0) % 360.0 - 180.0)
+            if delta > self.rotation_tolerance_degs:
+                return f"rotation {rot:.2f} off reference {self.expected_rotation_degs:.2f} by {delta:.2f} deg"
+        resid = getattr(solution, "residual_arcsec", None)
+        if self.max_residual_arcsec is not None and resid is not None and resid > self.max_residual_arcsec:
+            return f'residual {resid:.2f}" > {self.max_residual_arcsec}'
+        return None
 
     @property
     def consecutive_failures(self) -> int:
@@ -123,14 +159,13 @@ class GuideValidator:
             self._consecutive_failures += 1
             return ValidationResult(VALID_SOLVE_FAILED, reason=f"unusable solution: {ex}")
 
-        # Gate: too few matched stars -> do not trust the solve (counts as a failure, so a run of them alerts).
-        matched = getattr(solution, "matched_stars", None)
-        if self.min_matched_stars and matched is not None and matched < self.min_matched_stars:
+        # Quality gates: an untrustworthy solve changes nothing and counts as a failure, so a run of them alerts.
+        gate = self._quality_gate(solution)
+        if gate is not None:
             self._consecutive_failures += 1
-            reason = f"only {matched} matched stars (< {self.min_matched_stars})"
             if self._consecutive_failures >= self.max_consecutive_failures:
-                return ValidationResult(VALID_ALERT, reason=reason)
-            return ValidationResult(VALID_SOLVE_FAILED, reason=reason)
+                return ValidationResult(VALID_ALERT, reason=gate)
+            return ValidationResult(VALID_SOLVE_FAILED, reason=gate)
         self._consecutive_failures = 0
 
         error_arcsec = _separation_arcsec(self.pixel_to_sky.lock, now.lock)  # lock vs fibre-points-now
