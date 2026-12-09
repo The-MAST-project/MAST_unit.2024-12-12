@@ -1,6 +1,7 @@
 import datetime
 import json
 import os.path
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import astropy.units as u
@@ -13,6 +14,7 @@ from common.config import Config
 from common.const import Const
 from common.corrections import Correction, Corrections
 from common.filer import Filer, MoveGuardian
+from common.interfaces.guiding import GuiderTypes
 from common.interfaces.solving import SolverId, SolverInterface, SolvingResult, SolvingTolerance
 from common.mast_logging import get_logger
 from common.models.statuses import ImagerSettings
@@ -92,6 +94,16 @@ class Solver(SolverInterface):
 
         if self.unit.is_active(UnitActivities.Solving):
             imager_settings.make_file_name()
+            # The ZWO/mast stack solves in memory: expose without a FITS and hand the array to the solver,
+            # keeping only the -stars.jpg (no frame FITS to save, ship or discard) -- the same array route
+            # the guider's validation uses. The sky phase (if it ran) keeps the file route: its ROI centre
+            # is the sky patch, not the fibre, so the whole-frame-at-fibre array route would not fit it.
+            if (
+                self.unit.unit_conf.guider.method == GuiderTypes.Mast.value
+                and getattr(self._backend, "solves_in_memory", False)
+                and phase != "sky"
+            ):
+                return self._solve_in_memory_exposure(imager_settings, target, phase)
             if self._backend.name == "mastrometry.net":
                 assert imager_settings.image_path is not None, f"{op}: imager_settings.image_path is None"
                 imager_settings.image_path = imager_settings.image_path.replace(
@@ -152,9 +164,100 @@ class Solver(SolverInterface):
 
             if getattr(self._backend, "selects_sources", False):
                 shadow = self._shadow_for(imager_settings.image_path, phase)
-                selecting: Any = self._backend  # MastrometryDotNet: SolverInterface.solve has no `shadow` keyword
-                return selecting.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase, shadow=shadow)
+                selecting: Any = self._backend  # MastrometryDotNet: SolverInterface.solve has no `shadow`/`input_binning`
+                # The frame was captured at `imager_settings.binning` (2 for the ZWO/mast stack, where the
+                # acquisition images full-frame binned 2 so its solve lands on the guider's grid). Tell the
+                # solver, or it downsamples the already-binned frame a second time and the scale no longer fits.
+                return selecting.solve(
+                    unit=self.unit,
+                    settings=imager_settings,
+                    target=target,
+                    phase=phase,
+                    shadow=shadow,
+                    input_binning=imager_settings.binning,
+                    # On the mast stack the acquisition solves often and only the star map is wanted; keep
+                    # just the -stars.jpg (not the tens-of-MB solved FITS). Other stacks keep everything.
+                    star_map_only=(self.unit.unit_conf.guider.method == GuiderTypes.Mast.value),
+                )
             return self._backend.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase)
+
+    def _solve_in_memory_exposure(self, imager_settings, target: Coord, phase: Const.SolvingPhase):
+        """The ZWO/mast acquisition solve, in memory: expose **without** a FITS and hand the array to the
+        array route (as the guider's validation does), so only the -stars.jpg is kept. `make_file_name` has
+        already run, so its path gives the folder the jpg lands in and the descriptive stem it is named by;
+        the frame itself is never written."""
+        op = function_name()
+        imager_settings.save = False
+        assert self.unit.imager is not None
+        response = self.unit.imager.start_exposure(imager_settings)
+        if response and response.failed:
+            self.log_and_store_error(f"{op}: could not start acquisition exposure: {response=}")
+            return SolvingResult(succeeded=False, errors=[f"could not start exposure ({[response.errors]})"])
+        self.unit.imager.wait_for_image_ready()
+        frame = self.unit.imager.image_array
+        if frame is None:  # aborted, or the camera produced nothing -- as the file route treats a missing file
+            why = "the exposure was aborted" if not self.unit.is_active(UnitActivities.Solving) else "no image"
+            logger.warning(f"{op}: {why}, not solving")
+            return SolvingResult(succeeded=False, errors=[why])
+        return self.solve_in_memory(
+            frame,
+            target,
+            phase,
+            input_binning=imager_settings.binning,
+            fibre_xy=self._fibre_xy(),
+            artifacts_dir=Path(imager_settings.image_path).parent,
+            input_name=Path(imager_settings.image_path).stem,
+        )
+
+    def _fibre_xy(self) -> tuple[int, int]:
+        """The fibre pixel (full-frame, unbinned) from the guiding ROI config -- CRPIX for the whole-frame
+        in-memory solve, so the solved RA/Dec is the sky at the fibre (as the file route's ROI centre is)."""
+        cfg = self.unit.unit_conf.guiding.rois[self.unit.fcu_version]
+        return (int(cfg.fiber_x), int(cfg.fiber_y))
+
+    def solve_in_memory(
+        self,
+        image_array,
+        target: Coord,
+        phase: Const.SolvingPhase,
+        *,
+        input_binning: int,
+        fibre_xy: tuple[int, int] | None = None,
+        shadow: Any = None,
+        source_selection: Any = None,
+        image_header: Any = None,
+        artifacts_dir: Any = None,
+        input_name: str | None = None,
+        cpu_limit_seconds: int = 30,
+    ) -> SolvingResult | None:
+        """Solve a frame already in memory (design §3.1 array route), taking **no exposure** -- the caller
+        (the in-house guider) already holds the frame. Only a backend that advertises `solves_in_memory`
+        can: the PHD2-era backends read a file. The caller passes the frame's `input_binning` (the ZWO
+        stack is 2) and the cached `shadow`; `keep_artifacts` is off (the guide log records the result).
+        Sets and returns `latest_result`."""
+        op = function_name()
+        assert self._backend is not None, f"{op}: self._backend is None"
+        if not getattr(self._backend, "solves_in_memory", False):
+            raise SolverError(f"{op}: backend '{self._backend.name}' cannot solve an in-memory frame")
+        backend: Any = self._backend  # the SolverInterface.solve signature has none of these keywords
+        result = backend.solve(
+            unit=self.unit,
+            phase=phase,
+            target=target,
+            image_array=image_array,
+            image_header=image_header,
+            input_binning=input_binning,
+            fibre_xy=fibre_xy,
+            shadow=shadow,
+            source_selection=source_selection,
+            artifacts_dir=artifacts_dir,
+            input_name=input_name,
+            cpu_limit_seconds=cpu_limit_seconds,
+            keep_artifacts=False,
+            star_map_only=True,  # validation runs once a minute -- keep only the -stars.jpg, shipped
+        )
+        self.latest_result = result
+        return result
 
     def _shadow_for(self, image_path: str | None, phase: str):
         """The current acquisition's cached shadow model of this full frame, or None -- no acquisition, the
@@ -324,13 +427,15 @@ class Solver(SolverInterface):
             if imager_settings.image_path is None:
                 raise SolverError(f"{op}: imager_settings.image_path is None, cannot save the image")
 
-            # save the solver result for debugging
-            result_file_name = imager_settings.image_path.replace(".fits", "-solver_result.json")
-            os.makedirs(os.path.dirname(result_file_name), exist_ok=True)
-            with MoveGuardian().protect(result_file_name):
-                with open(result_file_name, "w") as fp:
-                    fp.write(json.dumps(result.to_dict(), indent=2))
-                filer.move_ram_to_shared(result_file_name)
+            # save the solver result for debugging -- beside the frame FITS. Skipped when nothing was
+            # saved to disk (the ZWO/mast in-memory route, which keeps only the -stars.jpg).
+            if imager_settings.save:
+                result_file_name = imager_settings.image_path.replace(".fits", "-solver_result.json")
+                os.makedirs(os.path.dirname(result_file_name), exist_ok=True)
+                with MoveGuardian().protect(result_file_name):
+                    with open(result_file_name, "w") as fp:
+                        fp.write(json.dumps(result.to_dict(), indent=2))
+                    filer.move_ram_to_shared(result_file_name)
 
             #
             # From "PlateSolve3 server documentation"
@@ -355,7 +460,8 @@ class Solver(SolverInterface):
                     msg = f"errors: '{result.errors}'"
                 boxed_log(logger, f"{op}: plate solver failed, {msg=}")
                 self.unit.errors.append(f"{op}: plate solver failed, {msg=}")
-                filer.move_ram_to_shared(imager_settings.image_path)
+                if imager_settings.save:  # no frame FITS on the in-memory route -- nothing to move
+                    filer.move_ram_to_shared(imager_settings.image_path)
                 continue  # next try
 
             else:
@@ -371,7 +477,8 @@ class Solver(SolverInterface):
                 # backend: astrometry_dot_net and planewave_cli move the input frame
                 # themselves, mastrometry does not, and on 2026-08-04 mastrometry was the
                 # configured one, so the ram disk filled over the night.
-                filer.move_ram_to_shared(imager_settings.image_path)
+                if imager_settings.save:  # no frame FITS on the in-memory route -- nothing to move
+                    filer.move_ram_to_shared(imager_settings.image_path)
 
                 assert result.solution is not None, f"{op}: result.solution is None"
                 delta_ra_arcsec, delta_dec_arcsec = target_offset_plain_arcsec(

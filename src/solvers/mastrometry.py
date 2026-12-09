@@ -3,10 +3,12 @@ import os
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 from astropy.coordinates import Angle
 from astropy.io import fits
 
@@ -57,6 +59,9 @@ def downsampled_frame_path(scratch: Path, input_image_path: str) -> Path:
 class MastrometryDotNet(SolverInterface):
     #: `Solver.solve` hands a backend that says so the acquisition's cached shadow model (`solve(shadow=)`).
     selects_sources = True
+    #: This backend's `solve` accepts an in-memory frame (`image_array` + `image_header`), so the facade's
+    #: `solve_in_memory` can route to it. The PHD2-era backends read a file only.
+    solves_in_memory = True
     """
     A PlateSolverInterface implementation that uses the astrometry.net solver
      (same as AstrometryDotNetSolver) but handles image downsampling and cropping
@@ -110,6 +115,12 @@ class MastrometryDotNet(SolverInterface):
         artifacts_dir: Path | None = None,
         fibre_xy: tuple[int, int] | None = None,
         shadow: ShadowModel | None = None,
+        image_array: np.ndarray | None = None,
+        image_header: fits.Header | None = None,
+        input_name: str | None = None,
+        input_binning: int = 1,
+        cpu_limit_seconds: int = 30,
+        star_map_only: bool = False,
     ) -> SolvingResult | None:
         """
         MAST specific astrometry.net solver implementation.
@@ -140,6 +151,33 @@ class MastrometryDotNet(SolverInterface):
         `shadow` (the unit passes it; the survey does not): the shadow model of the *full* frame, as the acquisition
         cached it. It is cropped to the ROI and used by the stage instead of a new detection, which is skipped
         for the `original` stage. If it is not for a frame of this size it is ignored and the stage detects.
+
+        `image_array` / `image_header` / `input_name` -- the **array route** (design §3.1): solve a frame already in
+        memory, so no full-frame FITS is read from disk or moved to the share. The in-house guider passes the current
+        guide frame this way for its validation solve. The array is the full frame the path form would have held (whole
+        and in the detector's binning: the solver downsamples it as always, or, with the `selective` stage, selects on
+        it and writes only the xylist). `image_header` carries the few keys the downsampled FITS and the source
+        selection read (saturation); an empty `fits.Header` is accepted and the selection then falls back as it does for
+        a header without `SATURATE`. `input_name` names the artifacts in place of a file stem. The caller **must keep
+        the array valid until the call returns** (the ZWO buffer is reused by the next exposure), and **must pass
+        `artifacts_dir`**: there is no input file whose folder the artifacts could follow. The path form is unchanged
+        and stays the only route for the PHD2 stack, which has no in-memory frame.
+
+        `input_binning` -- the binning the frame (array or file) is already at: 1 (PHD2, unbinned -- downsampled to the
+        2x2 solve grid as always) or 2 (the ZWO imager's hardware binning -- the frame *is* the solve grid). It is
+        independent of the array/path choice (a ZWO acquisition saves a binned *file*; the guider holds a binned
+        *array*). A pre-binned frame (`input_binning != 1`) is solved only through the `selective` grid stage, which uses
+        it as delivered; the plain downsample path would bin it again, so it is refused.
+
+        `cpu_limit_seconds` caps `solve-field`'s CPU time per attempt (`--cpulimit`). The default 30 is the
+        acquisition value; the guider's validation passes a few seconds so a pathological field cannot stall
+        the (synchronous) guide loop -- a solve that does not finish in budget is a failed validation, which
+        the loop skips.
+
+        `star_map_only` keeps and ships **only** the annotated ``-stars.jpg`` -- not the solved FITS (tens of
+        MB), the result text or the intermediates. The in-house guider's acquisition and validation solves
+        set it: they run often (a validation a minute) and only the picture is wanted. The cleanup then runs
+        on a thread, so the draw+move does not extend the (synchronous) validation.
         """
 
         self.unit: Unit | None = unit
@@ -147,12 +185,20 @@ class MastrometryDotNet(SolverInterface):
         #: `solve_field` (every attempt). The caller adds up the rest: it times the call as a whole.
         self.timings: dict[str, float] = {}
 
-        if full_frame_input_image_path is None:  # noqa: SIM102
-            if settings is not None:
-                assert settings.image_path is not None, f"{function_name()}: settings.image_path is None"
-                full_frame_input_image_path = settings.image_path
+        in_memory = image_array is not None
+        if in_memory:
+            # The array route (design §3.1): no input file. The artifacts take their name from `input_name`
+            # and go to `artifacts_dir`, since there is no input frame whose folder they could follow.
+            assert artifacts_dir is not None, f"{function_name()}: the array route requires artifacts_dir"
+            frame_name = f"{input_name or 'in-memory'}.fits"
+        else:
+            if full_frame_input_image_path is None:  # noqa: SIM102
+                if settings is not None:
+                    assert settings.image_path is not None, f"{function_name()}: settings.image_path is None"
+                    full_frame_input_image_path = settings.image_path
 
-        assert full_frame_input_image_path is not None, f"{function_name()}: full_frame_input_image_path is None"
+            assert full_frame_input_image_path is not None, f"{function_name()}: full_frame_input_image_path is None"
+            frame_name = Path(full_frame_input_image_path).name
 
         #
         # A temporary folder is created on the RAM disk for the solving process, and deleted afterwards.
@@ -170,7 +216,7 @@ class MastrometryDotNet(SolverInterface):
 
         # From the stem, not by editing the name: an input that is not *.fits (PHD2's
         # sav*.tmp guide frames) would otherwise give both artifacts the same path.
-        artifact_stem = f"{Path(full_frame_input_image_path).stem},solver={self.name}"
+        artifact_stem = f"{Path(frame_name).stem},solver={self.name}"
         new_fits_path = win_tmp_dir / f"{artifact_stem}.fits"
         result_file = win_tmp_dir / f"{artifact_stem}-result.txt"
 
@@ -186,13 +232,28 @@ class MastrometryDotNet(SolverInterface):
                 fibre_xy,
                 shadow,
                 artifacts_dir,
+                frame_name,
+                image_array,
+                image_header,
+                input_binning,
+                cpu_limit_seconds,
+                star_map_only,
             )
         finally:
             # The solved frame (it carries the WCS -- MAST_unit#27) and the solver's own
             # output are saved beside the frame they came from, then follow it to the shared
             # area. In `finally`, so a solve or read-back that raises still removes the scratch.
-            downsampled = downsampled_frame_path(win_tmp_dir, full_frame_input_image_path)
-            if artifacts_dir is not None:
+            downsampled = downsampled_frame_path(win_tmp_dir, frame_name)
+            if star_map_only:
+                # Keep and ship only the annotated -stars.jpg; discard the solved FITS, the result and the
+                # intermediates. On a thread, so the draw + move never extends the (synchronous) validation.
+                dest = artifacts_dir if artifacts_dir is not None else Path(full_frame_input_image_path).parent
+                Thread(
+                    target=self._run_logged,
+                    name="mastrometry-starmap",
+                    args=(self.cleanup, [], dest, win_tmp_dir, new_fits_path, downsampled, True, True),
+                ).start()
+            elif artifacts_dir is not None:
                 stem = new_fits_path.stem
                 self._run_logged(
                     self.cleanup,
@@ -217,18 +278,39 @@ class MastrometryDotNet(SolverInterface):
                     ),
                 ).start()
 
+    @contextmanager
+    def _open_frame(self, path: str | None, image_array: np.ndarray | None, image_header: fits.Header | None):
+        """Yield ``(header, data)`` for `_solve_in`, from either the in-memory frame (the array route,
+        design §3.1) or the FITS file (the PHD2/path route).
+
+        For the array a `fits.Header` only carries the few keys the downsampled FITS and the source
+        selection read (saturation); an empty one is accepted. The array is not copied: the caller must
+        keep it valid for the length of the solve (the ZWO buffer is reused by the next exposure)."""
+        if image_array is not None:
+            yield (image_header if image_header is not None else fits.Header()), image_array
+        else:
+            assert path is not None, f"{function_name()}: no frame path and no in-memory array"
+            with fits.open(path) as hdul:
+                yield hdul[0].header, hdul[0].data  # type: ignore
+
     def _solve_in(  # noqa: C901
         self,
         win_tmp_dir: Path,
         new_fits_path: Path,
         result_file: Path,
         phase: Const.SolvingPhase,
-        full_frame_input_image_path: str,
+        full_frame_input_image_path: str | None,
         target: Coord | None,
         source_selection: SourceSelectionSettings | None = None,
         fibre_xy: tuple[int, int] | None = None,
         shadow: ShadowModel | None = None,
         artifacts_dir: Path | None = None,
+        frame_name: str = "in-memory.fits",
+        image_array: np.ndarray | None = None,
+        image_header: fits.Header | None = None,
+        input_binning: int = 1,
+        cpu_limit_seconds: int = 30,
+        star_map_only: bool = False,
     ) -> SolvingResult | None:
         unit = self.unit
 
@@ -241,13 +323,11 @@ class MastrometryDotNet(SolverInterface):
         env["PATH"] = r"C:\cygwin64\bin" + os.pathsep + "/usr/lib/lapack" + os.pathsep + env.get("PATH", "")
 
         #
-        # Read the full frame FITS file we got from te imager
-        # We don't really know that the input image is full frame and unbinned, but we assume it is.
+        # The full frame we got from the imager: read from the FITS file (the path route), or taken straight
+        # from memory (the array route, design §3.1). Either way we don't really know that the input image is
+        # full frame and unbinned, but we assume it is.
         #
-        with fits.open(full_frame_input_image_path) as hdul:
-            header = hdul[0].header  # type: ignore
-            data = hdul[0].data  # type: ignore
-
+        with self._open_frame(full_frame_input_image_path, image_array, image_header) as (header, data):
             # Get image dimensions and data type from header
             height, width = data.shape
             dtype = data.dtype
@@ -272,28 +352,35 @@ class MastrometryDotNet(SolverInterface):
 
             fcu_version = self.unit.fcu_version if self.unit else FcuVersion.v2
 
-            match phase:
-                case "sky":
-                    assert fcu_version in unit_conf.acquisition.rois
-                    cfg = cast(SkyRoiConfig, unit_conf.acquisition.rois[fcu_version])
-                    sky_roi = SkyRoi(sky_x=cfg.sky_x, sky_y=cfg.sky_y, width=cfg.width, height=cfg.height)
+            # The array route (the in-house guider, design §3.3) solves the WHOLE frame with CRPIX at the
+            # fibre: the selective stage restricts the work to the region about the fibre, so there is no
+            # ROI to crop, and the phase's guiding ROI -- unbinned pixels, derived for a file -- does not
+            # apply to a binned in-memory frame. The fibre_xy branch below sets CRPIX.
+            if image_array is not None:
+                pass  # imager_roi stays None
+            else:
+                match phase:
+                    case "sky":
+                        assert fcu_version in unit_conf.acquisition.rois
+                        cfg = cast(SkyRoiConfig, unit_conf.acquisition.rois[fcu_version])
+                        sky_roi = SkyRoi(sky_x=cfg.sky_x, sky_y=cfg.sky_y, width=cfg.width, height=cfg.height)
 
-                    imager_roi = ImagerRoi.from_other(sky_roi)
+                        imager_roi = ImagerRoi.from_other(sky_roi)
 
-                case "spec":
-                    from common import asi
+                    case "spec":
+                        from common import asi
 
-                    camera_x_size = asi.ASI_294MM_WIDTH
-                    camera_y_size = asi.ASI_294MM_HEIGHT
-                    assert fcu_version in unit_conf.guiding.rois
-                    cfg = cast(SpecRoiConfig, unit_conf.guiding.rois[fcu_version])
+                        camera_x_size = asi.ASI_294MM_WIDTH
+                        camera_y_size = asi.ASI_294MM_HEIGHT
+                        assert fcu_version in unit_conf.guiding.rois
+                        cfg = cast(SpecRoiConfig, unit_conf.guiding.rois[fcu_version])
 
-                    imager_roi = derived_guiding_roi(cfg, camera_x_size, camera_y_size, unit_conf.guiding.binning)
+                        imager_roi = derived_guiding_roi(cfg, camera_x_size, camera_y_size, unit_conf.guiding.binning)
 
-                case _:
-                    # No ROI and no recognized phase: leave imager_roi=None
-                    # → no crop, refpix stays None, solve-field uses --crpix-center
-                    pass
+                    case _:
+                        # No ROI and no recognized phase: leave imager_roi=None
+                        # → no crop, refpix stays None, solve-field uses --crpix-center
+                        pass
 
             if imager_roi is not None:
                 if imager_roi.x + imager_roi.width > width or imager_roi.y + imager_roi.height > height:
@@ -364,6 +451,7 @@ class MastrometryDotNet(SolverInterface):
                     frame_shape=(height, width),
                     shadow=shadow if shadow is not None and tuple(shadow.image_shape) == tuple(data.shape) else None,
                     center=selection_center,
+                    input_binning=input_binning,
                 )
                 if stage.selection is not None and stage.selection.status == "ok":
                     # The selection's area, for the star map to draw (solvers/star_map.py).
@@ -381,11 +469,18 @@ class MastrometryDotNet(SolverInterface):
                     failure.selection = stage.record()
                     return failure
                 self.timings.update(stage.timings)
-                if artifacts_dir is not None:
+                if artifacts_dir is not None and not star_map_only:
                     self._write_shadow_picture(artifacts_dir, new_fits_path.stem, data, stage)
                 data = stage.data  # darkened, for shadowed; the input otherwise
 
             grid = stage.grid if stage is not None else None
+            if input_binning != 1 and grid is None:
+                # The plain path below block-means by `downsample_factor`, which would bin an
+                # already-binned frame a second time. Only the selective grid stage uses it as delivered.
+                raise ValueError(
+                    f"{function_name()}: a frame already binned {input_binning}x can only be solved "
+                    f"through the selective stage (source_selection.mode='{selection_settings.mode}')"
+                )
             if grid is not None:
                 # The selective stage has already brought the frame to the solve grid (hot pixels filled at full resolution,
                 # blocks averaged): that is the image, and the xylist is in its pixels. Its first block is the sensor's, so
@@ -431,8 +526,7 @@ class MastrometryDotNet(SolverInterface):
                 header["ROI_H"] = (imager_roi.height, "Height of ROI in original image")
 
             # Save downsampled image to temporary directory
-            assert full_frame_input_image_path is not None
-            downsampled_image_path = downsampled_frame_path(win_tmp_dir, full_frame_input_image_path)
+            downsampled_image_path = downsampled_frame_path(win_tmp_dir, frame_name)
             fits.writeto(downsampled_image_path, downsampled, header, overwrite=True)
             logger.info(f"{function_name()}: Saved downsampled image to '{downsampled_image_path}'")
 
@@ -455,7 +549,7 @@ class MastrometryDotNet(SolverInterface):
                 "--no-plots",
                 "--overwrite",
                 "--cpulimit",
-                "30",  # timeout in seconds
+                str(cpu_limit_seconds),  # CPU-seconds cap per solve-field attempt
                 "--solved",
                 "none",
                 "--match",
@@ -749,6 +843,7 @@ class MastrometryDotNet(SolverInterface):
         solved_fits: Path | None = None,
         solved_frame: Path | None = None,
         to_share: bool = True,
+        star_map_only: bool = False,
     ):
         """Keep the solver's own artifacts, discard its scratch.
 
@@ -756,11 +851,15 @@ class MastrometryDotNet(SolverInterface):
         FITS and the result text land beside it and are then handed to the mover -- the
         frame itself is moved by Solver.solve, which owns it. With `solved_fits` and
         `solved_frame` -- given when the artifacts are kept -- the star map of the solve goes
-        with them.
+        with them. `star_map_only` keeps just the annotated ``-stars.jpg`` (not even its JSON),
+        discarding everything else -- for the guider's frequent acquisition/validation solves.
         """
         filer = Filer(logger)
         if solved_fits is not None and solved_frame is not None:
-            files_to_move = [*files_to_move, *self._star_map_files(tmp_dir, solved_fits, solved_frame)]
+            star_map = self._star_map_files(tmp_dir, solved_fits, solved_frame)
+            files_to_move = (
+                [f for f in star_map if f.suffix == ".jpg"] if star_map_only else [*files_to_move, *star_map]
+            )
         files_to_move = [f for f in files_to_move if f.exists()]
         if files_to_move:
             target_folder.mkdir(parents=True, exist_ok=True)
