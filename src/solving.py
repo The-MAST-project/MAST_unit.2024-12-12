@@ -13,6 +13,7 @@ from common.config import Config
 from common.const import Const
 from common.corrections import Correction, Corrections
 from common.filer import Filer, MoveGuardian
+from common.interfaces.guiding import GuiderTypes
 from common.interfaces.solving import SolverId, SolverInterface, SolvingResult, SolvingTolerance
 from common.mast_logging import get_logger
 from common.models.statuses import ImagerSettings
@@ -163,6 +164,9 @@ class Solver(SolverInterface):
                     phase=phase,
                     shadow=shadow,
                     input_binning=imager_settings.binning,
+                    # On the mast stack the acquisition solves often and only the star map is wanted; keep
+                    # just the -stars.jpg (not the tens-of-MB solved FITS). Other stacks keep everything.
+                    star_map_only=(self.unit.unit_conf.guider.method == GuiderTypes.Mast.value),
                 )
             return self._backend.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase)
 
@@ -205,6 +209,7 @@ class Solver(SolverInterface):
             input_name=input_name,
             cpu_limit_seconds=cpu_limit_seconds,
             keep_artifacts=False,
+            star_map_only=True,  # validation runs once a minute -- keep only the -stars.jpg, shipped
         )
         self.latest_result = result
         return result

@@ -120,6 +120,7 @@ class MastrometryDotNet(SolverInterface):
         input_name: str | None = None,
         input_binning: int = 1,
         cpu_limit_seconds: int = 30,
+        star_map_only: bool = False,
     ) -> SolvingResult | None:
         """
         MAST specific astrometry.net solver implementation.
@@ -172,6 +173,11 @@ class MastrometryDotNet(SolverInterface):
         acquisition value; the guider's validation passes a few seconds so a pathological field cannot stall
         the (synchronous) guide loop -- a solve that does not finish in budget is a failed validation, which
         the loop skips.
+
+        `star_map_only` keeps and ships **only** the annotated ``-stars.jpg`` -- not the solved FITS (tens of
+        MB), the result text or the intermediates. The in-house guider's acquisition and validation solves
+        set it: they run often (a validation a minute) and only the picture is wanted. The cleanup then runs
+        on a thread, so the draw+move does not extend the (synchronous) validation.
         """
 
         self.unit: Unit | None = unit
@@ -237,7 +243,16 @@ class MastrometryDotNet(SolverInterface):
             # output are saved beside the frame they came from, then follow it to the shared
             # area. In `finally`, so a solve or read-back that raises still removes the scratch.
             downsampled = downsampled_frame_path(win_tmp_dir, frame_name)
-            if artifacts_dir is not None:
+            if star_map_only:
+                # Keep and ship only the annotated -stars.jpg; discard the solved FITS, the result and the
+                # intermediates. On a thread, so the draw + move never extends the (synchronous) validation.
+                dest = artifacts_dir if artifacts_dir is not None else Path(full_frame_input_image_path).parent
+                Thread(
+                    target=self._run_logged,
+                    name="mastrometry-starmap",
+                    args=(self.cleanup, [], dest, win_tmp_dir, new_fits_path, downsampled, True, True),
+                ).start()
+            elif artifacts_dir is not None:
                 stem = new_fits_path.stem
                 self._run_logged(
                     self.cleanup,
@@ -826,6 +841,7 @@ class MastrometryDotNet(SolverInterface):
         solved_fits: Path | None = None,
         solved_frame: Path | None = None,
         to_share: bool = True,
+        star_map_only: bool = False,
     ):
         """Keep the solver's own artifacts, discard its scratch.
 
@@ -833,11 +849,15 @@ class MastrometryDotNet(SolverInterface):
         FITS and the result text land beside it and are then handed to the mover -- the
         frame itself is moved by Solver.solve, which owns it. With `solved_fits` and
         `solved_frame` -- given when the artifacts are kept -- the star map of the solve goes
-        with them.
+        with them. `star_map_only` keeps just the annotated ``-stars.jpg`` (not even its JSON),
+        discarding everything else -- for the guider's frequent acquisition/validation solves.
         """
         filer = Filer(logger)
         if solved_fits is not None and solved_frame is not None:
-            files_to_move = [*files_to_move, *self._star_map_files(tmp_dir, solved_fits, solved_frame)]
+            star_map = self._star_map_files(tmp_dir, solved_fits, solved_frame)
+            files_to_move = (
+                [f for f in star_map if f.suffix == ".jpg"] if star_map_only else [*files_to_move, *star_map]
+            )
         files_to_move = [f for f in files_to_move if f.exists()]
         if files_to_move:
             target_folder.mkdir(parents=True, exist_ok=True)
