@@ -11,8 +11,11 @@ from types import SimpleNamespace
 import pytest
 
 try:
+    import numpy as np
+
     import solving as solving_mod
     from common.activities import UnitActivities
+    from common.config.rois import FcuVersion
     from solving import Solver
 except Exception as ex:  # noqa: BLE001 -- the import chain is unit-only on some CI
     pytest.skip(f"solving import chain unavailable here ({ex!r})", allow_module_level=True)
@@ -21,6 +24,7 @@ except Exception as ex:  # noqa: BLE001 -- the import chain is unit-only on some
 class _Backend:
     name = "mastrometry.net"
     selects_sources = True
+    solves_in_memory = True
 
     def __init__(self):
         self.kwargs = None
@@ -64,3 +68,36 @@ def test_facade_forwards_the_frame_binning(binning, monkeypatch):
     _facade(backend).solve(imager_settings=_settings(binning), target=None, phase="spec")
     assert backend.kwargs is not None
     assert backend.kwargs["input_binning"] == binning  # the frame's binning, not the solver's fixed ×2
+
+
+def test_mast_acquisition_solves_in_memory(monkeypatch):
+    # On the mast stack, a (non-sky) acquisition solve goes through the array route: no frame FITS,
+    # the solver gets the in-memory array + the fibre CRPIX, and only the -stars.jpg is kept.
+    monkeypatch.setattr(solving_mod, "safety_get_sensor", lambda **kw: None)
+    backend = _Backend()
+    frame = np.zeros((2822, 4144), dtype=np.uint16)
+    s = object.__new__(Solver)
+    s.unit = SimpleNamespace(
+        is_active=lambda a: a == UnitActivities.Solving,
+        imager=SimpleNamespace(start_exposure=lambda st: None, wait_for_image_ready=lambda: None, image_array=frame),
+        fcu_version=FcuVersion.v2,
+        unit_conf=SimpleNamespace(
+            solving=SimpleNamespace(source_selection=None),
+            guider=SimpleNamespace(method="mast"),
+            guiding=SimpleNamespace(rois={FcuVersion.v2: SimpleNamespace(fiber_x=4335, fiber_y=3095)}),
+        ),
+        errors=[],
+    )
+    s._backend = backend
+    s.latest_result = None
+
+    settings = _settings(2)
+    s.solve(imager_settings=settings, target=None, phase="spec")
+
+    assert settings.save is False  # switched to the in-memory exposure
+    assert backend.kwargs is not None
+    assert backend.kwargs["image_array"] is frame  # the array, not a file
+    assert "settings" not in backend.kwargs  # not the file route
+    assert backend.kwargs["input_binning"] == 2
+    assert backend.kwargs["fibre_xy"] == (4335, 3095)  # unbinned fibre as CRPIX
+    assert backend.kwargs["star_map_only"] is True  # keep only the -stars.jpg
