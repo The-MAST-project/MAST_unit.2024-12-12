@@ -237,6 +237,7 @@ class MastrometryDotNet(SolverInterface):
                 image_header,
                 input_binning,
                 cpu_limit_seconds,
+                star_map_only,
             )
         finally:
             # The solved frame (it carries the WCS -- MAST_unit#27) and the solver's own
@@ -309,6 +310,7 @@ class MastrometryDotNet(SolverInterface):
         image_header: fits.Header | None = None,
         input_binning: int = 1,
         cpu_limit_seconds: int = 30,
+        star_map_only: bool = False,
     ) -> SolvingResult | None:
         unit = self.unit
 
@@ -467,7 +469,7 @@ class MastrometryDotNet(SolverInterface):
                     failure.selection = stage.record()
                     return failure
                 self.timings.update(stage.timings)
-                if artifacts_dir is not None:
+                if artifacts_dir is not None and not star_map_only:
                     self._write_shadow_picture(artifacts_dir, new_fits_path.stem, data, stage)
                 data = stage.data  # darkened, for shadowed; the input otherwise
 
