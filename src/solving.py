@@ -1,6 +1,7 @@
 import datetime
 import json
 import os.path
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import astropy.units as u
@@ -93,6 +94,16 @@ class Solver(SolverInterface):
 
         if self.unit.is_active(UnitActivities.Solving):
             imager_settings.make_file_name()
+            # The ZWO/mast stack solves in memory: expose without a FITS and hand the array to the solver,
+            # keeping only the -stars.jpg (no frame FITS to save, ship or discard) -- the same array route
+            # the guider's validation uses. The sky phase (if it ran) keeps the file route: its ROI centre
+            # is the sky patch, not the fibre, so the whole-frame-at-fibre array route would not fit it.
+            if (
+                self.unit.unit_conf.guider.method == GuiderTypes.Mast.value
+                and getattr(self._backend, "solves_in_memory", False)
+                and phase != "sky"
+            ):
+                return self._solve_in_memory_exposure(imager_settings, target, phase)
             if self._backend.name == "mastrometry.net":
                 assert imager_settings.image_path is not None, f"{op}: imager_settings.image_path is None"
                 imager_settings.image_path = imager_settings.image_path.replace(
@@ -169,6 +180,40 @@ class Solver(SolverInterface):
                     star_map_only=(self.unit.unit_conf.guider.method == GuiderTypes.Mast.value),
                 )
             return self._backend.solve(unit=self.unit, settings=imager_settings, target=target, phase=phase)
+
+    def _solve_in_memory_exposure(self, imager_settings, target: Coord, phase: Const.SolvingPhase):
+        """The ZWO/mast acquisition solve, in memory: expose **without** a FITS and hand the array to the
+        array route (as the guider's validation does), so only the -stars.jpg is kept. `make_file_name` has
+        already run, so its path gives the folder the jpg lands in and the descriptive stem it is named by;
+        the frame itself is never written."""
+        op = function_name()
+        imager_settings.save = False
+        assert self.unit.imager is not None
+        response = self.unit.imager.start_exposure(imager_settings)
+        if response and response.failed:
+            self.log_and_store_error(f"{op}: could not start acquisition exposure: {response=}")
+            return SolvingResult(succeeded=False, errors=[f"could not start exposure ({[response.errors]})"])
+        self.unit.imager.wait_for_image_ready()
+        frame = self.unit.imager.image_array
+        if frame is None:  # aborted, or the camera produced nothing -- as the file route treats a missing file
+            why = "the exposure was aborted" if not self.unit.is_active(UnitActivities.Solving) else "no image"
+            logger.warning(f"{op}: {why}, not solving")
+            return SolvingResult(succeeded=False, errors=[why])
+        return self.solve_in_memory(
+            frame,
+            target,
+            phase,
+            input_binning=imager_settings.binning,
+            fibre_xy=self._fibre_xy(),
+            artifacts_dir=Path(imager_settings.image_path).parent,
+            input_name=Path(imager_settings.image_path).stem,
+        )
+
+    def _fibre_xy(self) -> tuple[int, int]:
+        """The fibre pixel (full-frame, unbinned) from the guiding ROI config -- CRPIX for the whole-frame
+        in-memory solve, so the solved RA/Dec is the sky at the fibre (as the file route's ROI centre is)."""
+        cfg = self.unit.unit_conf.guiding.rois[self.unit.fcu_version]
+        return (int(cfg.fiber_x), int(cfg.fiber_y))
 
     def solve_in_memory(
         self,
@@ -382,13 +427,15 @@ class Solver(SolverInterface):
             if imager_settings.image_path is None:
                 raise SolverError(f"{op}: imager_settings.image_path is None, cannot save the image")
 
-            # save the solver result for debugging
-            result_file_name = imager_settings.image_path.replace(".fits", "-solver_result.json")
-            os.makedirs(os.path.dirname(result_file_name), exist_ok=True)
-            with MoveGuardian().protect(result_file_name):
-                with open(result_file_name, "w") as fp:
-                    fp.write(json.dumps(result.to_dict(), indent=2))
-                filer.move_ram_to_shared(result_file_name)
+            # save the solver result for debugging -- beside the frame FITS. Skipped when nothing was
+            # saved to disk (the ZWO/mast in-memory route, which keeps only the -stars.jpg).
+            if imager_settings.save:
+                result_file_name = imager_settings.image_path.replace(".fits", "-solver_result.json")
+                os.makedirs(os.path.dirname(result_file_name), exist_ok=True)
+                with MoveGuardian().protect(result_file_name):
+                    with open(result_file_name, "w") as fp:
+                        fp.write(json.dumps(result.to_dict(), indent=2))
+                    filer.move_ram_to_shared(result_file_name)
 
             #
             # From "PlateSolve3 server documentation"
@@ -413,7 +460,8 @@ class Solver(SolverInterface):
                     msg = f"errors: '{result.errors}'"
                 boxed_log(logger, f"{op}: plate solver failed, {msg=}")
                 self.unit.errors.append(f"{op}: plate solver failed, {msg=}")
-                filer.move_ram_to_shared(imager_settings.image_path)
+                if imager_settings.save:  # no frame FITS on the in-memory route -- nothing to move
+                    filer.move_ram_to_shared(imager_settings.image_path)
                 continue  # next try
 
             else:
@@ -429,7 +477,8 @@ class Solver(SolverInterface):
                 # backend: astrometry_dot_net and planewave_cli move the input frame
                 # themselves, mastrometry does not, and on 2026-08-04 mastrometry was the
                 # configured one, so the ram disk filled over the night.
-                filer.move_ram_to_shared(imager_settings.image_path)
+                if imager_settings.save:  # no frame FITS on the in-memory route -- nothing to move
+                    filer.move_ram_to_shared(imager_settings.image_path)
 
                 assert result.solution is not None, f"{op}: result.solution is None"
                 delta_ra_arcsec, delta_dec_arcsec = target_offset_plain_arcsec(
