@@ -35,7 +35,10 @@ def _facade(backend):
     s.unit = SimpleNamespace(
         is_active=lambda a: a == UnitActivities.Solving,
         imager=SimpleNamespace(start_exposure=lambda st: None, wait_for_image_saved=lambda: None),
-        unit_conf=SimpleNamespace(solving=SimpleNamespace(source_selection=None)),  # -> _shadow_for None
+        unit_conf=SimpleNamespace(
+            solving=SimpleNamespace(source_selection=None),  # -> _shadow_for None
+            guider=SimpleNamespace(method="phd2"),  # -> star_map_only False (not the mast stack)
+        ),
         errors=[],
     )
     s._backend = backend
