@@ -17,6 +17,7 @@ from astropy.coordinates import Angle
 import solving
 from acquisition import ApproachMode
 from common.activities import UnitActivities
+from common.interfaces.guiding import GuiderTypes
 from common.interfaces.solving import SolverId, SolvingResult, SolvingSolution, SolvingTolerance
 from common.models.statuses import ImagerSettings
 from common.utils import Coord
@@ -154,6 +155,9 @@ def _exposing_solver(spy, imager, monkeypatch) -> tuple[Solver, _Backend]:
     monkeypatch.setattr(solving, "safety_get_sensor", lambda *a, **k: None)
     unit = _unit(spy, _acquisition())
     unit.imager = imager
+    # `solve` asks the unit's config which guider it has: the in-memory route and the star-map-only
+    # policy are the "mast" guider's. These tests are the file route, so any other one.
+    unit.unit_conf = SimpleNamespace(guider=SimpleNamespace(method=GuiderTypes.Phd2.value))
     solver = _solver(unit)
     backend = _Backend()
     solver._backend = backend  # type: ignore[assignment]
