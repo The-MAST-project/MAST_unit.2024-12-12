@@ -271,13 +271,11 @@ class OpticalCenterCalibrator:
             return None
 
     def _persist(self, result: OpticalCenterResult, slope, st):
-        conf = self.unit.unit_conf
+        conf = self.unit.unit_conf  # read only: the edit is made on update_unit's private copy
         assert conf is not None
-        if conf.calibration is None:
-            conf.calibration = CalibrationConfig()
         # Servicing the optics bumps the epoch elsewhere; re-calibrating within
         # the same epoch keeps it, a first calibration starts at 0.
-        previous = conf.calibration.products.optical_center
+        previous = conf.calibration.products.optical_center if conf.calibration is not None else None
         epoch = previous.mechanical_epoch if previous is not None else 0
         record = OpticalCenterCalibration(
             center_x=result.center_x,
@@ -292,9 +290,14 @@ class OpticalCenterCalibrator:
             timestamp=time_stamp(),
             mechanical_epoch=epoch,
         )
-        conf.calibration.products.optical_center = record
+
+        def _save_optical_center_calibration(conf) -> None:
+            if conf.calibration is None:
+                conf.calibration = CalibrationConfig()
+            conf.calibration.products.optical_center = record
+
         try:
-            Config().set_unit(unit_name=self.unit.hostname, unit_conf=conf)
+            Config().update_unit(_save_optical_center_calibration, unit_name=self.unit.hostname)
             logger.info(
                 f"saved calibration.products.optical_center for '{self.unit.hostname}': "
                 f"center=({record.center_x:.1f}, {record.center_y:.1f}) "
