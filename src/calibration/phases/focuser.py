@@ -561,8 +561,6 @@ class FocuserCalibrator:
 
     # ---------------------------------------------------------------- persist
     def _persist(self, result, best: int, temperature, temperature_read_time):
-        conf = self.unit.unit_conf
-        assert conf is not None
         n_valid = len([s for s in (result.focus_samples or []) if s.is_valid])
         record = FocuserCalibration(
             best_position=best,
@@ -573,11 +571,17 @@ class FocuserCalibrator:
             temperature_read_time=temperature_read_time,
             timestamp=time_stamp(),
         )
-        if conf.calibration is None:
-            conf.calibration = CalibrationConfig()
-        conf.calibration.products.focuser = record
+
+        def _save_focuser_calibration(conf) -> None:
+            if conf.calibration is None:
+                conf.calibration = CalibrationConfig()
+            conf.calibration.products.focuser = record
+
         try:
-            Config().set_unit(unit_name=self.unit.hostname, unit_conf=conf)
+            # update_unit hands the mutator a private copy and writes only what it changed.
+            # Editing `self.unit.unit_conf` and passing it to set_unit mutated the object every
+            # other reader shares, and (MAST_common#143) left nothing to compare it with.
+            Config().update_unit(_save_focuser_calibration, unit_name=self.unit.hostname)
             logger.info(
                 f"saved calibration.products.focuser for '{self.unit.hostname}': "
                 f"best_position={best} tolerance={record.tolerance} temp={temperature}"

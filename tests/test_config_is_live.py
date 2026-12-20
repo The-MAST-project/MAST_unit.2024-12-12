@@ -440,3 +440,22 @@ def test_the_service_starts_watching():
     assert "Config().start_watching()" in (SRC / "app.py").read_text(encoding="utf-8"), (
         "app.py must call Config().start_watching() or the unit keeps a startup snapshot"
     )
+
+
+def test_nothing_saves_the_configuration_with_set_unit():
+    """`set_unit` is for a configuration the caller built or was handed; the unit edits its own
+    through `update_unit`.
+
+    The two calibration phases used to alias `unit_conf`, assign into it and call `set_unit`.
+    That mutates the object every reader shares, and since MAST_common's `set_unit` writes only
+    what differs from the configuration the caller read, an edited-in-place `get_unit()` result
+    is its own baseline: it is refused. The alias also slipped past the test above, because the
+    assignment goes through a local name, not through `unit_conf`.
+    """
+    offenders = []
+    for path in python_files():
+        for node in ast.walk(parse(path)):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "set_unit":
+                offenders.append(f"{path.relative_to(SRC)}:{node.lineno}")
+
+    assert not offenders, "use Config().update_unit() instead of set_unit():\n  " + "\n  ".join(offenders)
