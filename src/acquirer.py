@@ -9,7 +9,7 @@ from fastapi import Query
 
 from acquisition import Acquisition, ApproachMode
 from common import asi
-from common.activities import UnitActivities
+from common.activities import StageActivities, UnitActivities
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.config.rois import FcuVersion, SkyRoiConfig
 from common.endpoints import Tier, endpoint
@@ -52,6 +52,9 @@ SPEC_MIRROR_IN = "spec-mirror-in"
 REQUIRED_COMPONENTS = ("mount", "guider", "imager", "solver", "stage")
 
 ACQUISITION_CANCELLED = "the acquisition was cancelled"
+#: How long a stage move may take to arrive at its preset.
+STAGE_ARRIVAL_TIMEOUT_SECONDS = 120.0
+STAGE_POLL_SECONDS = 0.2
 
 #: The handover's failure when guiding stops before PHD2 ever locked on a star.
 GUIDING_NEVER_LOCKED = "guiding stopped before locking on a star"
@@ -185,6 +188,34 @@ class Acquirer:
             time.sleep(0.2)
         return True
 
+    def _await_arrival(self, preset: StagePresetPosition) -> str | None:
+        """Wait until the stage has arrived at `preset`. None, or why not.
+
+        The stage's `Moving` activity is raised when a move is commanded and ends only when the
+        stage is within `close_enough` of its final target, or with `move_error` set (a controller
+        error, or the nudges used up). Not `is_moving`, which clears when the motor stops -- even
+        short of the target, before the stage nudges it, and between the legs of a from-above move.
+        """
+        stage = self.unit.required_stage
+        target = stage.presets[preset]
+        deadline = time.monotonic() + STAGE_ARRIVAL_TIMEOUT_SECONDS
+        while stage.is_active(StageActivities.Moving):
+            if self._cancelled():
+                return ACQUISITION_CANCELLED
+            if time.monotonic() >= deadline:
+                return (
+                    f"the stage did not reach '{preset.value}' within {STAGE_ARRIVAL_TIMEOUT_SECONDS:g} s "
+                    f"(at {stage.position})"
+                )
+            time.sleep(STAGE_POLL_SECONDS)
+        # "Finished moving" is not "arrived". A stop short of target -- a limit or encoder-border
+        # hit, or a stall the stage gave up nudging -- is a loud failure on the stage (#412).
+        if stage.move_error is not None:
+            return f"stage did not reach '{preset.value}': {stage.move_error}"
+        if not stage.close_enough(target):
+            return f"the stage stopped at {stage.position}, not at '{preset.value}' ({target})"
+        return None
+
     def _await_slew(self, slew_commanded_at: float | None) -> bool:
         """Wait out the slew commanded at `slew_commanded_at` (monotonic; None if there was
         none), returning False if cancelled while it ran.
@@ -288,7 +319,7 @@ class Acquirer:
         """Move the stage to `preset` and wait until it has arrived (not merely stopped).
 
         None when it is there; else why not, with the acquisition already unwound (a cancel
-        as `ACQUISITION_CANCELLED`, a refused or stopped-short move as its reason). No fixed
+        as `ACQUISITION_CANCELLED`, a refused, stopped-short or timed-out move as its reason). No fixed
         settle -- arrival is the stage's `Moving` activity ending within `close_enough` (#412).
         """
         response = self.unit.required_stage.move_to_preset(preset)
@@ -300,23 +331,14 @@ class Acquirer:
             logger.error(f"{op}: {failure}")
             self._unwind_failed_phase(acquisition_exposure_series)
             return failure
-        if not self._await_stage():
+        failure = self._await_arrival(preset)
+        if failure == ACQUISITION_CANCELLED:
             self._abandon(op, acquisition_exposure_series)
-            return ACQUISITION_CANCELLED
-        # "Finished moving" is not "arrived". A stop short of target -- a limit or encoder-border
-        # hit, or a persistent stall -- is a loud failure on the stage (#412); solving here would
-        # take the reference with the mirror in the wrong place, the very thing the mirror-out /
-        # SPEC phases exist to avoid.
-        move_error = self.unit.required_stage.move_error
-        if move_error is not None:
-            failure = f"stage did not reach '{preset.value}': {move_error}"
+            return failure
+        if failure is not None:
             logger.error(f"{op}: {failure}")
             self._unwind_failed_phase(acquisition_exposure_series)
             return failure
-        # No fixed settle: `_await_stage` returned because the stage's `Moving` activity ended, and
-        # the activity ends only once the stage is within `close_enough` of the target (or on
-        # MVCMD_ERROR, caught above). The old 5 s sleep stood in for an arrival check that now
-        # exists, and was ~10 s of dead time on every FCU-v2 acquisition (#412).
         logger.info(f"stage now at {self.unit.required_stage.position} ('{preset.value}')")
         return None
 

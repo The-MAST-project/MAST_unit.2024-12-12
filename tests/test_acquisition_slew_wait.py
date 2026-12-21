@@ -17,6 +17,7 @@ from acquirer import ACQUISITION_CANCELLED, Acquirer
 from common.activities import UnitActivities
 from common.config.rois import FcuVersion, SkyRoiConfig
 from mount import SETTLE_START_GRACE_SECONDS, SLEW_SETTLE_TOLERANCE_ARCSEC
+from stage import StagePresetPosition
 
 SLEW_WAIT = "slew-wait"
 SOLVE = "solve"
@@ -56,6 +57,7 @@ class _Stage:
     is_moving = False
     move_error = None
     position = 0
+    presets = dict.fromkeys(StagePresetPosition, 0)
 
     def __init__(self, events, clock, travel_seconds):
         self.events, self.clock, self.travel_seconds = events, clock, travel_seconds
@@ -63,6 +65,12 @@ class _Stage:
     def move_to_preset(self, preset):
         self.events.append(f"stage->{preset}")
         self.clock.now += self.travel_seconds
+
+    def is_active(self, activity):
+        return False  # each move has arrived by the time its command returns
+
+    def close_enough(self, target):
+        return self.position == target
 
 
 class _Imager:

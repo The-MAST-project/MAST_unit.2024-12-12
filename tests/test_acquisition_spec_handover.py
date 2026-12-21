@@ -20,11 +20,13 @@ import acquirer as acquirer_module
 from acquirer import ACQUISITION_CANCELLED, SPEC_MIRROR_IN, SPEC_MIRROR_OUT, Acquirer
 from common.canonical import CanonicalResponse
 from common.config.rois import FcuVersion
+from stage import StagePresetPosition
 
 
 class _Stage:
     is_moving = False
     move_error = None
+    presets = {StagePresetPosition.Min: 100, StagePresetPosition.Spec: 321297, StagePresetPosition.Sky: 190000}
 
     def __init__(self, events, refuse=None, stop_short=None):
         self.events, self.refuse, self.stop_short, self.position = events, refuse, stop_short, 0
@@ -33,11 +35,17 @@ class _Stage:
         self.events.append(f"stage->{preset.value}")
         if self.refuse == preset.value:
             return CanonicalResponse(errors=["out of range"])
-        self.position = {"min": 100, "spec": 321297, "sky": 190000}[preset.value]
+        self.position = self.presets[preset]
         # A successful command clears any prior error; a stop-short leaves the mirror off target
         # with move_error set once motion ends -- exactly as the driver's ontimer does (#412).
         self.move_error = f"did not reach {preset.value}" if self.stop_short == preset.value else None
         return CanonicalResponse(value="ok")
+
+    def is_active(self, activity):
+        return False  # each move has ended by the time its command returns
+
+    def close_enough(self, target):
+        return self.position == target
 
 
 class _Solver:
