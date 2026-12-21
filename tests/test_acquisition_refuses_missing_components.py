@@ -28,6 +28,9 @@ class _Unit:
         self.errors: list[str] = ["stale, must be cleared"]
         self.reference_image = "stale"
 
+    def is_active(self, activity):
+        return False
+
 
 def _acquirer(missing=()):
     a = object.__new__(Acquirer)

@@ -850,17 +850,20 @@ def test_an_abort_during_positioning_stops_the_run(session):
 
 
 class FakeAcquirer:
-    """Shaped like the real one: `run_acquisition` raises `Acquiring` only after a delay,
-    and the endpoint spawns it on a thread and returns at once. The delay is the window in
-    which "not started yet" used to read as "finished" (MAST_unit#316)."""
+    """Shaped like the real one: `begin` admits the run and raises `Acquiring`, and
+    `run_acquisition` ends it after a delay; the endpoint spawns it on a thread and returns at
+    once. The delay is the window in which "not started yet" used to read as "finished"
+    (MAST_unit#316)."""
 
     START_DELAY_S = 0.3
     RUN_S = 0.3
 
-    def __init__(self, unit, *, failure=None, refusal=None):
+    def __init__(self, unit, *, failure=None, refusal=None, admission_refusal=None):
         self.unit = unit
         self.failure = failure
         self.refusal = refusal
+        self.admission_refusal = admission_refusal
+        self.begun = 0
         self.requested: dict = {}
         self.finished = False
 
@@ -870,13 +873,19 @@ class FakeAcquirer:
         self.requested = kwargs
         if self.refusal is not None:
             return CanonicalResponse(errors=[self.refusal])
-        return SimpleNamespace(failure=None)
+        return SimpleNamespace(failure=None, folder="unused")
+
+    def begin(self, acquisition):
+        from common.activities import UnitActivities
+
+        self.begun += 1
+        self.unit.start_activity(UnitActivities.Acquiring)
+        return self.admission_refusal
 
     def run_acquisition(self, acquisition):
         from common.activities import UnitActivities
 
         time.sleep(self.START_DELAY_S)
-        self.unit.start_activity(UnitActivities.Acquiring)
         time.sleep(self.RUN_S)
         acquisition.failure = self.failure
         self.unit.end_activity(UnitActivities.Acquiring)
@@ -900,6 +909,30 @@ def test_the_run_waits_for_an_acquisition_that_starts_late(session):
 
     assert s._acquire() is True
     assert unit.acquirer.finished, "the spiral must not start before the acquisition ends"
+
+
+def test_the_acquisition_is_admitted_once_before_it_runs(session):
+    s, unit, _mount, _meter = session()
+    unit.acquirer = FakeAcquirer(unit)
+
+    assert s._acquire() is True
+    assert unit.acquirer.begun == 1
+
+
+def test_an_acquisition_the_acquirer_refuses_fails_the_run_and_never_runs(session, monkeypatch):
+    import flux_metering.session as session_module
+
+    released: list = []
+    monkeypatch.setattr(
+        session_module, "MoveGuardian", lambda: SimpleNamespace(release_folder=lambda folder, **kw: released.append(folder))
+    )
+    s, unit, _mount, _meter = session()
+    unit.acquirer = FakeAcquirer(unit, admission_refusal="an acquisition is in progress")
+
+    assert s._acquire() is False
+    assert "an acquisition is in progress" in (s.state.last_error or "")
+    assert not unit.acquirer.finished
+    assert released == ["unused"]
 
 
 def test_an_acquisition_that_misses_tolerance_fails_the_run(session):

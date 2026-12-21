@@ -8,13 +8,13 @@ Needs no hardware: every component is a stub that records what it was asked to d
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 import acquirer as acquirer_module
 from acquirer import ACQUISITION_CANCELLED, Acquirer
-from common.activities import UnitActivities
 from common.config.rois import FcuVersion, SkyRoiConfig
 from mount import SETTLE_START_GRACE_SECONDS, SLEW_SETTLE_TOLERANCE_ARCSEC
 from stage import StagePresetPosition
@@ -41,7 +41,7 @@ class _Mount:
         self.events.append(SLEW_WAIT)
         self.settles.append(kwargs)
         if self.cancel_during_slew:
-            self.unit.activities.discard(UnitActivities.Acquiring)
+            self.unit.acquisition.cancelled.set()  # what a stop does
         return True
 
 
@@ -152,12 +152,15 @@ def _acquisition(slew_to_target=True, skip_sky=False):
         gain_absolute=None,
         gain_percent=None,
         save_corrections=lambda phase: None,
+        cancelled=threading.Event(),
+        guiding_started=False,
     )
 
 
 def _acquire(unit, acquisition, monkeypatch):
     a = object.__new__(Acquirer)
     a.unit = unit
+    unit.acquisition = acquisition
     monkeypatch.setattr(acquirer_module, "time", SimpleNamespace(monotonic=unit.clock.monotonic, sleep=lambda s: None))
     return Acquirer.do_acquire(a, acquisition)
 

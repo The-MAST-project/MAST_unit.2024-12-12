@@ -1,6 +1,7 @@
 import datetime
 import json
 import os.path
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import astropy.units as u
@@ -163,6 +164,7 @@ class Solver(SolverInterface):
         phase: str,
         parent_activity: UnitActivities | None = None,
         max_tries: int = 3,
+        cancelled: Callable[[], bool] | None = None,
     ) -> bool:
         """
         Tries for max_tries times to:
@@ -179,6 +181,8 @@ class Solver(SolverInterface):
         :param solving_tolerance: How close do we need to be to stop trying
         :param parent_activity: If the parent_activity (e.g. UnitActivities.Acquiring, UnitActivities.Guiding)
                is stopped, this function stops as well
+        :param cancelled: Polled with the parent activity; True stops this function too. The
+               acquirer passes its run's cancel event, which a stop sets without clearing a flag.
         :param max_tries: How many times to try to get withing the solving_tolerance
         :param phase: One of ['sky', 'spec', 'guiding'], or, on FCU v2, 'spec-mirror-out' / 'spec-mirror-in'.
                The name picks the folder and the corrections record; any phase but 'sky' solves as 'spec'.
@@ -199,6 +203,7 @@ class Solver(SolverInterface):
                 phase=phase,
                 parent_activity=parent_activity,
                 max_tries=max_tries,
+                cancelled=cancelled,
             )
         finally:
             # Every exit, not only the two that used to end it: a cancellation by the
@@ -220,6 +225,7 @@ class Solver(SolverInterface):
         phase: str,
         parent_activity: UnitActivities | None,
         max_tries: int,
+        cancelled: Callable[[], bool] | None,
     ) -> bool:
         """The body of `solve_and_correct`, which raises and ends `Solving` around it."""
         op = function_name()
@@ -227,8 +233,10 @@ class Solver(SolverInterface):
             op += f":{phase=}:{approach_mode=}"
 
         def was_cancelled() -> bool:
-            return not self.unit.is_active(UnitActivities.Solving) or (
-                parent_activity is not None and not self.unit.is_active(parent_activity)
+            return (
+                not self.unit.is_active(UnitActivities.Solving)
+                or (parent_activity is not None and not self.unit.is_active(parent_activity))
+                or (cancelled is not None and cancelled())
             )
 
         if self.unit.acquirer is not None and not self.unit.acquirer.latest_acquisition:

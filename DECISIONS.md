@@ -2,6 +2,36 @@
 
 ---
 
+## [2026-12-21] One acquisition at a time; a stop only asks it to end
+
+**Why:** two mast03 nights, both found by Oren Ironi. On 2026-11-23 a second
+`start_acquisition_and_guiding` was admitted 17 s after the first: both drove the mount, one
+thread's exit cleared `Acquiring` (the other's cancel signal) and the first crashed on the
+exposure series the second had replaced. On 2026-12-16 `stop_acquisition_and_guiding` cleared the
+flags and answered while the run was still in its tail; a start 4 s later was admitted, and the
+old tail's `end_activity(Acquiring)` cancelled it. #303, #326.
+
+**What:** confined to the acquisition and guiding path; no registry and no general gate.
+- `Acquirer.begin` checks and raises `Acquiring` under one lock, before the endpoint answers and
+  before the thread exists. A start is refused while `Acquiring` or `Guiding` is up, as
+  "stopping" when the running acquisition was asked to end. Flux metering's synchronous
+  `run_acquisition` goes through `begin` too.
+- Each `Acquisition` has its own `cancelled` event, the `_expose_cancelled` pattern. A stop and
+  `unit/abort` set it and stop the hardware as before; they no longer clear `Acquiring`, `Guiding`
+  or `Positioning` while an acquisition runs. The run polls the event between solves, passes it
+  to `solve_and_correct` (`cancelled=`, beside `parent_activity`), and waits on it in the PHD2
+  handover, which ends only on a stop (the unit's `Guiding` is not cleared when PHD2 stops on its
+  own, #363, and PHD2's `is_guiding` is false through calibration).
+- `run_acquisition`'s `finally` settles the outcome, releases the folder, then clears the run's
+  flags. A stopped run that failed settles `ABORTED`, whatever its failure text.
+- No escape for a thread that never exits: no incident has shown one, and a raising run is now
+  covered by the `finally`. Starts stay refused until a service restart; `/shutdown` still works.
+
+**Implications:** a script that stops and restarts must wait for `Acquiring` and `Guiding` to
+clear, or retry a refused start. A stop during the slew unwinds after the slew settles. With
+nothing running, `stop_acquisition_and_guiding` still stops an exposure and tracking as before.
+`SolvingGuider` cancels its solves on `Guiding`, the flag its own loop runs on.
+
 ## [2026-11-29] Autofocus accepts a solution whose sweep brackets focus; `max_tolerance` only warns
 
 **Why:** ps3cli's `tolerance` is the depth of focus, `sqrt(0.05) * d0 / sqrt(a)`, not an

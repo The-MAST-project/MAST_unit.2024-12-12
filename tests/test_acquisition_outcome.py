@@ -9,6 +9,7 @@ Needs no hardware: every path here returns before touching a component.
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -23,6 +24,13 @@ class _Unit:
             setattr(self, name, None if name in missing else object())
         self.errors: list[str] = []
         self.reference_image = None
+
+    def end_activity(self, activity):
+        pass
+
+
+def _acquisition(failure):
+    return SimpleNamespace(folder="unused", failure=failure, cancelled=threading.Event(), guiding_started=False)
 
 
 def _acquirer(missing=()):
@@ -53,7 +61,7 @@ def test_do_acquire_returns_why_it_did_not_acquire():
 
 def test_run_acquisition_records_the_failure_on_the_acquisition():
     a = _acquirer(missing={"stage"})
-    acquisition = SimpleNamespace(folder="unused", failure="stale")
+    acquisition = _acquisition(failure="stale")
 
     Acquirer.run_acquisition(a, acquisition)
 
@@ -64,7 +72,7 @@ def test_run_acquisition_records_the_failure_on_the_acquisition():
 def test_run_acquisition_records_success_as_no_failure(monkeypatch):
     a = _acquirer()
     monkeypatch.setattr(a, "do_acquire", lambda acquisition: None, raising=False)
-    acquisition = SimpleNamespace(folder="unused", failure="stale")
+    acquisition = _acquisition(failure="stale")
 
     Acquirer.run_acquisition(a, acquisition)
 
@@ -78,7 +86,7 @@ def test_an_acquisition_that_raises_is_recorded_as_failed(monkeypatch):
         raise RuntimeError("the solver fell over")
 
     monkeypatch.setattr(a, "do_acquire", boom, raising=False)
-    acquisition = SimpleNamespace(folder="unused", failure=None)
+    acquisition = _acquisition(failure=None)
 
     Acquirer.run_acquisition(a, acquisition)
 

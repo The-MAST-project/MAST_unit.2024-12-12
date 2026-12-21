@@ -1,5 +1,6 @@
 import datetime
 import os
+import threading
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
@@ -97,10 +98,15 @@ class Acquisition:
         self.use_set_limit_frame = use_set_limit_frame
         self.solver_data: Any = None  # May be set by the solver, to remember something
         #: Set by `Acquirer.run_acquisition` when the acquisition ends: None when it
-        #: reached tolerance, otherwise why it did not. `Acquiring` clears either way.
+        #: reached tolerance, otherwise why it did not. `Acquiring` clears after it is set.
         self.failure: str | None = None
         #: Set by `Acquirer.start`: what `FullUnitStatus.latest.acquisition` reports for this run.
         self.latest: LatestAcquisition | None = None
+        #: Set by a stop (`stop_acquisition_and_guiding`, `unit/abort`): how this run is told to
+        #: end. The run's own, so a stop never reaches a later run; the flags are not the signal.
+        self.cancelled = threading.Event()
+        #: Set when the handover starts guiding: `Guiding` is then this run's to clear.
+        self.guiding_started = False
 
     def save_corrections(self, phase: str):
         if phase in self.corrections:

@@ -1012,12 +1012,17 @@ class Unit(Component, OpmodeBase):
         operation really stopped watches its flag clear in `status`, the same mechanism
         every `completion=<flag>` endpoint already publishes.
 
-        **The exposure run is the one exception, and on purpose.** It is cancelled through
+        **The exposure run is an exception, and on purpose.** It is cancelled through
         `_expose_cancelled` rather than by clearing `UnitActivities.Exposing`, so that flag
         goes on meaning "a run is in flight" until the thread has closed its exposure series
         and stopped tracking. Clearing it here would open `expose`'s one-run-at-a-time guard
         while the old thread was still unwinding, and a second run arriving in that window
         overwrites the series the first is about to close (#212).
+
+        **The acquisition is the other**, for the same reason: `stop_acquisition_and_guiding`
+        sets the run's own `Acquisition.cancelled`, and the run clears `Acquiring`, `Guiding`
+        and `Positioning` once it has unwound. Cleared here, they were read as the cancel of a
+        start admitted in the gap (mast03, 2026-12-16), and the start is now refused until then.
 
         Each sub-abort is attempted independently, and a failure in one is collected
         rather than allowed to skip the others.

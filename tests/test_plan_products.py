@@ -101,6 +101,8 @@ class TestStartAcquisition:
         a.unit.claim_plan = a.unit.claimed.append
         monkeypatch.setattr(Acquirer, "prepare_acquisition", lambda self, **kw: SimpleNamespace(folder=folder))
         monkeypatch.setattr(Acquirer, "start", lambda self, acquisition, plan_id=None: None)
+        monkeypatch.setattr(Acquirer, "refusal", lambda self: None)  # admission is tested elsewhere
+        monkeypatch.setattr(Acquirer, "begin", lambda self, acquisition: None)
         return a
 
     def test_with_a_plan_the_folder_is_announced(self, acquirer, sent, folder):
@@ -117,6 +119,8 @@ class TestStartAcquisition:
     def test_a_refused_request_announces_nothing(self, monkeypatch, sent):
         a = Acquirer.__new__(Acquirer)
         monkeypatch.setattr(Acquirer, "prepare_acquisition", lambda self, **kw: CanonicalResponse(errors=["no"]))
+        monkeypatch.setattr(Acquirer, "refusal", lambda self: None)  # admission is tested elsewhere
+        monkeypatch.setattr(Acquirer, "begin", lambda self, acquisition: None)
 
         response = Acquirer.endpoint_start_acquisition_and_guiding(a, plan_id=ULID)
 
@@ -163,6 +167,8 @@ class TestHiddenFromOperators:
 
         monkeypatch.setattr(Acquirer, "prepare_acquisition", lambda self, **kw: SimpleNamespace(folder=folder))
         monkeypatch.setattr(Acquirer, "start", lambda self, acquisition, plan_id=None: None)
+        monkeypatch.setattr(Acquirer, "refusal", lambda self: None)  # admission is tested elsewhere
+        monkeypatch.setattr(Acquirer, "begin", lambda self, acquisition: None)
         acquirer = Acquirer.__new__(Acquirer)
         acquirer.unit = SimpleNamespace(claim_plan=lambda plan_id: None)
 

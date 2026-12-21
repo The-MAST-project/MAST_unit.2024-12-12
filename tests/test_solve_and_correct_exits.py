@@ -67,6 +67,20 @@ class TestSolvingEndsOnEveryExit:
         assert _call(_solver(unit)) is False
         assert not unit.is_active(UnitActivities.Solving)
 
+    def test_cancelled_stops_it_while_the_parent_is_still_up(self, activity_spy):
+        """The acquirer's stop sets its run's event and leaves `Acquiring` up (MAST_unit#303)."""
+        unit = _unit(activity_spy, _acquisition())
+        unit.start_activity(UnitActivities.Acquiring)
+        solver = _solver(unit)
+
+        def must_not_solve(**_):
+            raise AssertionError("solved after a stop")
+
+        solver.solve = must_not_solve  # type: ignore[method-assign]
+
+        assert _call(solver, parent_activity=None, cancelled=lambda: True) is False
+        assert not unit.is_active(UnitActivities.Solving)
+
     def test_solve_raises(self, activity_spy):
         unit = _unit(activity_spy, _acquisition())
         unit.start_activity(UnitActivities.Acquiring)
