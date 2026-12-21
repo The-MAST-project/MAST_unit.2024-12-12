@@ -244,8 +244,8 @@ both now in place:
   not `operational`, so a recovery move is always commandable.
 - **Refusal (every consumer).** Each path that moves the stage to a preset and then assumes it got
   there now refuses to proceed on a refused **or** stopped-short move: the acquirer (`_move_stage`,
-  the FCU-v2 mirror-out/SPEC phases), `autofocusing._run_autofocus` (→ Sky),
-  `focus_on_star._position_stage` (→ Sky/Spec) and `flux_metering._position_folding_mirror` (→ SPEC).
+  the FCU-v2 mirror-out/SPEC phases), `autofocusing._run_autofocus` (→ Sky) and
+  `focus_on_star._position_stage` (→ Sky/Spec).
 
 There is **no** automatic switch-release (§2): a stop-short means something a human should see.
 
@@ -288,8 +288,8 @@ home-blocking. Still to confirm per-unit at rollout: that each unit homes and pa
 Each phase is independently useful and testable.
 
 **Status (2026-12-07):** all three phases are implemented and validated on mast00 (MAST_unit#448),
-together with the §7 arrival check wired into all four stage-preset consumers (acquirer, autofocus,
-focus_on_star, flux_metering).
+together with the §7 arrival check wired into the stage-preset consumers (acquirer, autofocus,
+focus_on_star; a fourth, in-unit flux metering, has since been removed).
 
 ## 11. Decisions
 
