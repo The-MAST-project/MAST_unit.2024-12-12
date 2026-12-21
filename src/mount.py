@@ -50,9 +50,9 @@ FINDING_HOME_CEILING_SECONDS = 120
 #: 20 deg/s; a stopped axis reads ~0.001 (mast00, 2026-10-12).
 AXIS_AT_REST_DEGS_PER_SECOND = 0.01
 
-# The runaway guard (MAST_unit#435). PROVISIONAL, all three: chosen by replaying Oren Ironi's
-# 2 Hz PWI4 recordings of mast01, 26-28 Nov 2026 (tests/test_mount_runaway.py), and still to be
-# measured on a unit, including a mount/stop and a /unit/abort mid-slew.
+# The runaway guard (MAST_unit#435). All three chosen by replaying Oren Ironi's 2 Hz PWI4
+# recordings of mast01, 26-28 Nov 2026, and checked against full-speed slews stopped by
+# mount/abort and /unit/abort on mast01, 14 Dec 2026 (tests/test_mount_runaway.py).
 #
 #: A setpoint velocity below this (deg/s) counts as "commanded to stay put". Admits sidereal
 #: tracking (0.004) and the near-zero setpoints PWI4 reported during a goto sent into a swing

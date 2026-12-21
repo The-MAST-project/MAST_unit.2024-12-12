@@ -11,8 +11,9 @@ row at each poll time, and run 20 start offsets 0.1 s apart, so a result does no
 the poll happened to land. (The 28 Nov runs are 0.5 s apart, the 26 Nov rows 0.42 s, and the
 27 Nov rows have 3-4 s gaps, so a fixed every-Nth-row stride would not be a 2 s poll.)
 
-Every threshold here is provisional (see the constants in `mount.py`): the guard still has
-to be measured on a unit, including a `mount/stop` and a `/unit/abort` mid-slew.
+The thresholds (the constants in `mount.py`) were then checked against two full-speed slews
+stopped mid-way on mast01, 14 Dec 2026, by `mount/abort` and by `/unit/abort`, recorded by Oren
+Ironi at about 1.7 Hz: the axis moved with its setpoint at rest for one poll at most.
 """
 
 from __future__ import annotations
@@ -63,6 +64,7 @@ NORMAL = [
     "night1126_rerun_goto_correction_guiding",  # 26 Nov 21:12: goto, a 2' correction, guiding
     "night1127_slew_2133",  # 27 Nov, measured velocity recorded: a slew, then tracking
     "night1127_slew_2220",
+    "night1214_midslew_stops",  # 14 Dec: 20 deg/s slews stopped 1 s in, by mount/abort and /unit/abort
 ]
 
 
@@ -151,7 +153,7 @@ def test_normal_motion_does_not_trip(name, phase):
 
 
 @pytest.mark.parametrize("phase", PHASES)
-@pytest.mark.parametrize("name", [n for n in NORMAL if not n.startswith("night1127")])
+@pytest.mark.parametrize("name", [n for n in NORMAL if not n.startswith(("night1127", "night1214"))])
 def test_normal_motion_does_not_trip_on_measured_velocity_either(name, phase):
     assert _replay(_with_derived_measured(_load(name)), phase) is None
 
@@ -168,7 +170,7 @@ def test_the_re_home_that_rang_for_13_s_is_borderline(derived):
     assert 0 < trips < len(PHASES), f"trips on {trips} of {len(PHASES)} offsets"
 
 
-def _reading(setpoint=0.0, measured=0.0, position=0.0):
+def _reading(setpoint: float = 0.0, measured: float | None = 0.0, position: float = 0.0) -> AxisReading:
     return AxisReading(setpoint=setpoint, measured=measured, position=position)
 
 
@@ -496,7 +498,7 @@ class ReportingStub(Stub):
     name = "mount"
     detected = False
     was_shut_down = False
-    ascom = None
+    ascom: object | None = None
 
     def is_on(self):
         return True

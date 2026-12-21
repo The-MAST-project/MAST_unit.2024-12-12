@@ -58,8 +58,7 @@ The watcher keeps reading the camera: a sensor that gets there late is logged
 the sensor reached the set point, `F` it did not); a frame taken before any verdict, or with
 the cooler switched off, has no `COOLOK`.
 
-The mount's 2 s poll guards against a runaway axis (MAST_unit#435; **provisional**, the
-thresholds in `src/mount.py` are still to be measured on a unit). An axis whose setpoint
+The mount's 2 s poll guards against a runaway axis (MAST_unit#435). An axis whose setpoint
 velocity has stayed below `RUNAWAY_SETPOINT_AT_REST_DEGS_PER_SECOND` for
 `RUNAWAY_PERSISTENCE_SECONDS` and that still moves faster than `RUNAWAY_SPEED_DEGS_PER_SECOND`
 trips it: the unit logs `DEGRADED mount-runaway=axis<N> speed=… source=… at-rest-for=…s` at

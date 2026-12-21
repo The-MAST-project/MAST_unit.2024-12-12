@@ -2,35 +2,10 @@
 
 ---
 
-## [2026-11-29] Autofocus accepts a solution whose sweep brackets focus; `max_tolerance` only warns
-
-**Why:** ps3cli's `tolerance` is the depth of focus, `sqrt(0.05) * d0 / sqrt(a)`, not an
-error on the vertex (#237). Gating on it rejected every broad V-curve however well measured
-(mast03, 2026-11-27: five fits at 22332 +- 24, all rejected) and passed a fit whose vertex lay
-outside its own sweep (mast01, 2026-11-26: 23460 saved as known-good, about 385 ticks from
-focus).
-
-**What:** team decision, 2026-11-29. Confined to `autofocusing.py`.
-- `focus_solution_problem` is the gate: reject a missing or NaN `tolerance`, a vertex outside
-  the sampled range, or the smallest stars at either end of the sweep (which also rejects fewer
-  than three valid samples). On the 17 recorded fits of 2026-09-14 and 2026-11-26/27 it trusts
-  exactly the ones the nights' outcomes endorse.
-- `autofocus.max_tolerance` stays in the schema; exceeding it logs a warning and the solution is
-  accepted. No MAST_common or database change.
-- `start_autofocus` defaults `ticks_per_step` and `number_of_images` to the unit's
-  `autofocus.spacing` and `autofocus.images`; the hard-coded 50 and 5 hid them.
-- Retries are unchanged: each re-runs the same sweep around the start position, so a sweep that
-  misses focus still misses it on every try. Moving the sweep between tries is left for later.
-- The dormant PWI4 path in `unit.py` is untouched and still gates on `max_tolerance`.
-
-**Implications:** a run that does not bracket focus fails and restores the focuser, as before;
-the operator widens or moves the sweep. No R-squared or edge-rise threshold: the calibration
-path's (0.85, 1.25) were tuned for HFD over wider sweeps and would reject 8 of 11 good ps3cli
-fits.
 ## [2026-11-29] Proposed: disconnect a mount whose axis keeps moving with its setpoint at rest
 
-**Status: proposed.** Every threshold and policy below is provisional until it is measured on a
-unit, and the PR stays a draft until then.
+**Status: proposed.** The thresholds are checked against mid-slew stops on a unit (below); the
+policies left open under Implications are for review.
 
 **Why:** on mast01, 26-28 Nov 2026, a bad axis1 drive tune left axis1 swinging +-10..37 deg at
 up to 28 deg/s after a home. PWI4 reported setpoint velocity 0, `is_slewing` False and RMS
@@ -61,7 +36,12 @@ offsets (`tests/test_mount_runaway.py`). The three recorded runaways (28 Nov run
 end-of-home ringing up to +-3 deg, homes at rest, a 2' acquisition correction, tracking and
 guiding do not. Normal motion was 0.07 deg/s or slower 6 s after the setpoint reached 0;
 runaways were 7-28 deg/s. The closest case is the 26 Nov 21:22 re-home under the bad tune,
-which rang for about 13 s and stopped 11 deg off home: it trips on 15 of 20 offsets.
+which rang for about 13 s and stopped 11 deg off home: it trips on 15 of 20 offsets. A normal
+stop mid-slew also drops the setpoint to 0 while the axis moves: on mast01, 14 Dec 2026, Oren
+Ironi stopped two 20 deg/s slews 1 s in, by `mount/abort` and by `/unit/abort`, with PWI4's status
+at about 1.7 Hz. The setpoint was at rest 0.7-1.4 s after the command and the axis under
+0.05 deg/s by 2.0 s; the setpoint was at rest with the axis above 1 deg/s on one poll at most
+(4.1 deg/s, once), against the 8 s the trip needs. Neither stop trips on any offset.
 
 **Implications:** a home that does not come to rest is caught by the trip, not by failing the
 startup; `Unit.startup` is unchanged. A trip during a startup still reaches every component
@@ -72,8 +52,32 @@ for about 1.5 min if PHD2 does not answer (30 s per RPC), which costs nothing on
 disconnected. Not yet decided, and not in this change: refusing a
 reconnect or a startup of a tripped mount (the latch would sit on MAST_unit#305's homed flag),
 keeping the trip across a service restart, and whether the thresholds become configuration.
-A normal `mount/stop` or `/unit/abort` mid-slew also drops the setpoint to 0 while the axis is
-moving and has not been recorded yet; the thresholds are final only after replaying it.
+
+## [2026-11-29] Autofocus accepts a solution whose sweep brackets focus; `max_tolerance` only warns
+
+**Why:** ps3cli's `tolerance` is the depth of focus, `sqrt(0.05) * d0 / sqrt(a)`, not an
+error on the vertex (#237). Gating on it rejected every broad V-curve however well measured
+(mast03, 2026-11-27: five fits at 22332 +- 24, all rejected) and passed a fit whose vertex lay
+outside its own sweep (mast01, 2026-11-26: 23460 saved as known-good, about 385 ticks from
+focus).
+
+**What:** team decision, 2026-11-29. Confined to `autofocusing.py`.
+- `focus_solution_problem` is the gate: reject a missing or NaN `tolerance`, a vertex outside
+  the sampled range, or the smallest stars at either end of the sweep (which also rejects fewer
+  than three valid samples). On the 17 recorded fits of 2026-09-14 and 2026-11-26/27 it trusts
+  exactly the ones the nights' outcomes endorse.
+- `autofocus.max_tolerance` stays in the schema; exceeding it logs a warning and the solution is
+  accepted. No MAST_common or database change.
+- `start_autofocus` defaults `ticks_per_step` and `number_of_images` to the unit's
+  `autofocus.spacing` and `autofocus.images`; the hard-coded 50 and 5 hid them.
+- Retries are unchanged: each re-runs the same sweep around the start position, so a sweep that
+  misses focus still misses it on every try. Moving the sweep between tries is left for later.
+- The dormant PWI4 path in `unit.py` is untouched and still gates on `max_tolerance`.
+
+**Implications:** a run that does not bracket focus fails and restores the focuser, as before;
+the operator widens or moves the sweep. No R-squared or edge-rise threshold: the calibration
+path's (0.85, 1.25) were tuned for HFD over wider sweeps and would reject 8 of 11 good ps3cli
+fits.
 
 ## [2026-11-29] A cooler that cannot reach its set point is a degradation, not a hang
 
