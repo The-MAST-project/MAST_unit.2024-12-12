@@ -161,6 +161,7 @@ def _acquire(unit, acquisition, monkeypatch):
     a = object.__new__(Acquirer)
     a.unit = unit
     unit.acquisition = acquisition
+    a._current = acquisition  # as `begin` leaves it
     monkeypatch.setattr(acquirer_module, "time", SimpleNamespace(monotonic=unit.clock.monotonic, sleep=lambda s: None))
     return Acquirer.do_acquire(a, acquisition)
 

@@ -234,25 +234,26 @@ class Acquirer:
             finally:
                 self._end(acquisition)  # whatever else failed: no escape frees a unit left busy
 
-    @staticmethod
-    def _cancelled(acquisition: Acquisition) -> bool:
-        """True once a stop has asked `acquisition` to end.
+    def _cancelled(self) -> bool:
+        """True once a stop has asked the running acquisition to end.
 
         Its own event, not the `Acquiring` flag: a flag cleared from outside was read as a
-        cancel by whichever run held it next (mast03, 2026-12-16). Polled between the solves
-        too -- the stage moves and the `is_moving` spins -- and passed to `solve_and_correct`.
+        cancel by whichever run held it next (mast03, 2026-12-16). `_current` is the caller's
+        own run, since no successor is admitted until that run's `_end`. Polled between the
+        solves too -- the stage moves and the `is_moving` spins -- and passed to `solve_and_correct`.
         """
-        return acquisition.cancelled.is_set()
+        current = self._current
+        return current is not None and current.cancelled.is_set()
 
-    def _await_stage(self, acquisition: Acquisition) -> bool:
+    def _await_stage(self) -> bool:
         """Wait out a stage move, returning False if cancelled while it runs."""
         while self.unit.required_stage.is_moving:
-            if self._cancelled(acquisition):
+            if self._cancelled():
                 return False
             time.sleep(0.2)
         return True
 
-    def _await_arrival(self, acquisition: Acquisition, preset: StagePresetPosition) -> str | None:
+    def _await_arrival(self, preset: StagePresetPosition) -> str | None:
         """Wait until the stage has arrived at `preset`. None, or why not.
 
         The stage's `Moving` activity is raised when a move is commanded and ends only when the
@@ -264,7 +265,7 @@ class Acquirer:
         target = stage.presets[preset]
         deadline = time.monotonic() + STAGE_ARRIVAL_TIMEOUT_SECONDS
         while stage.is_active(StageActivities.Moving):
-            if self._cancelled(acquisition):
+            if self._cancelled():
                 return ACQUISITION_CANCELLED
             if time.monotonic() >= deadline:
                 return (
@@ -280,7 +281,7 @@ class Acquirer:
             return f"the stage stopped at {stage.position}, not at '{preset.value}' ({target})"
         return None
 
-    def _await_slew(self, acquisition: Acquisition, slew_commanded_at: float | None) -> bool:
+    def _await_slew(self, slew_commanded_at: float | None) -> bool:
         """Wait out the slew commanded at `slew_commanded_at` (monotonic; None if there was
         none), returning False if cancelled while it ran.
 
@@ -298,7 +299,7 @@ class Acquirer:
                 dist_tolerance_arcsec=SLEW_SETTLE_TOLERANCE_ARCSEC,
                 start_grace_seconds=max(0.0, SETTLE_START_GRACE_SECONDS - elapsed),
             )
-        return not self._cancelled(acquisition)
+        return not self._cancelled()
 
     def _abandon(self, op: str, acquisition_exposure_series=None) -> None:
         """Unwind exactly as a failed phase does.
@@ -361,7 +362,7 @@ class Acquirer:
                 return f"handover to guiding failed: {'; '.join(response.errors or [])}"
 
             locked = False
-            while not self._cancelled(acquisition):
+            while not self._cancelled():
                 if not locked and guider.is_locked:
                     locked = True
                     if outcome is not None:
@@ -380,9 +381,7 @@ class Acquirer:
         self.unit.required_mount.stop_tracking()
         return None
 
-    def _move_stage(
-        self, op: str, acquisition: Acquisition, preset: StagePresetPosition, acquisition_exposure_series
-    ) -> str | None:
+    def _move_stage(self, op: str, preset: StagePresetPosition, acquisition_exposure_series) -> str | None:
         """Move the stage to `preset` and wait until it has arrived (not merely stopped).
 
         None when it is there; else why not, with the acquisition already unwound (a cancel
@@ -398,7 +397,7 @@ class Acquirer:
             logger.error(f"{op}: {failure}")
             self._unwind_failed_phase(acquisition_exposure_series)
             return failure
-        failure = self._await_arrival(acquisition, preset)
+        failure = self._await_arrival(preset)
         if failure == ACQUISITION_CANCELLED:
             self._abandon(op, acquisition_exposure_series)
             return failure
@@ -441,22 +440,22 @@ class Acquirer:
             make_corrections=acquisition.make_corrections,
             imager_settings=settings,
             solving_tolerance=self.spec_phase_tolerance(),
-            cancelled=lambda: self._cancelled(acquisition),
+            cancelled=self._cancelled,
             phase=phase,
             max_tries=tries,
         )
         acquisition.save_corrections(phase)
         logger.info(f"{op}: phase '{phase.upper()}' {achieved_tolerances=}")
         if not achieved_tolerances:
-            failure = self._phase_failure(acquisition, phase, tries)
+            failure = self._phase_failure(phase, tries)
             self._unwind_failed_phase(acquisition_exposure_series)
             return failure
         return None
 
-    def _phase_failure(self, acquisition: Acquisition, phase: str, tries: int) -> str:
+    def _phase_failure(self, phase: str, tries: int) -> str:
         """Why a phase ended without reaching tolerance: `solve_and_correct` returns False
         for a cancellation too, and the two call for different responses."""
-        if self._cancelled(acquisition):
+        if self._cancelled():
             return f"{ACQUISITION_CANCELLED} during phase '{phase.upper()}'"
         return f"phase '{phase.upper()}' did not reach tolerance in {tries} tries"
 
@@ -607,7 +606,7 @@ class Acquirer:
             #
             self.unit.required_stage.move_to_preset(StagePresetPosition.Sky)
 
-            if not self._await_stage(acquisition) or not self._await_slew(acquisition, slew_commanded_at):
+            if not self._await_stage() or not self._await_slew(slew_commanded_at):
                 self._abandon(op)
                 return ACQUISITION_CANCELLED
 
@@ -664,7 +663,7 @@ class Acquirer:
                 make_corrections=acquisition.make_corrections,
                 imager_settings=sky_settings,
                 solving_tolerance=SolvingTolerance(ra_tolerance, dec_tolerance),
-                cancelled=lambda: self._cancelled(acquisition),
+                cancelled=self._cancelled,
                 phase="sky",
                 max_tries=tries,
             )
@@ -672,7 +671,7 @@ class Acquirer:
             acquisition.save_corrections(phase)
 
             if not achieved_tolerances:
-                failure = self._phase_failure(acquisition, phase, tries)
+                failure = self._phase_failure(phase, tries)
                 self.unit.required_mount.stop_tracking()
                 self.unit.required_imager.end_exposure_series(acquisition_exposure_series)
                 return failure
@@ -685,11 +684,11 @@ class Acquirer:
         boxed_log(logger, [f"starting phase '{phase.upper()}'"])
 
         failure = self._move_stage(
-            op, acquisition, StagePresetPosition.Min if is_v2 else StagePresetPosition.Spec, acquisition_exposure_series
+            op, StagePresetPosition.Min if is_v2 else StagePresetPosition.Spec, acquisition_exposure_series
         )
         if failure is not None:
             return failure
-        if not self._await_slew(acquisition, slew_commanded_at):
+        if not self._await_slew(slew_commanded_at):
             self._abandon(op, acquisition_exposure_series)
             return ACQUISITION_CANCELLED
 
@@ -704,7 +703,7 @@ class Acquirer:
             phase = SPEC_MIRROR_IN
             boxed_log(logger, [f"starting phase '{phase.upper()}'", "mirror moving to SPEC"])
             self.unit.start_activity(UnitActivities.Positioning)
-            failure = self._move_stage(op, acquisition, StagePresetPosition.Spec, acquisition_exposure_series)
+            failure = self._move_stage(op, StagePresetPosition.Spec, acquisition_exposure_series)
             if failure is not None:
                 return failure
             self.unit.end_activity(UnitActivities.Positioning)

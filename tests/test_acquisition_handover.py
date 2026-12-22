@@ -114,6 +114,7 @@ def _handover(response: CanonicalResponse, script: list[str], outcome: LatestAcq
     acquirer.unit = unit
     outcome = outcome or LatestAcquisition(state=AcquisitionState.RUNNING).begin()
     acquisition = SimpleNamespace(latest=outcome, cancelled=_Script(unit, script), guiding_started=False)
+    acquirer._current = acquisition  # as `begin` leaves it
     failure = acquirer._hand_over_to_guider("test", acquisition)
     return failure, outcome, unit
 
@@ -151,6 +152,7 @@ def test_still_calibrating_is_still_running():
     acquisition = SimpleNamespace(
         latest=outcome, cancelled=_Script(unit, ["Calibrating", "Calibrating"]), guiding_started=False
     )
+    acquirer._current = acquisition
     acquirer._hand_over_to_guider("test", acquisition)
 
     assert seen == [AcquisitionState.RUNNING, AcquisitionState.RUNNING]
