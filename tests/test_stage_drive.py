@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections import deque
 from types import SimpleNamespace
 
 import pytest
@@ -67,6 +68,10 @@ def _chart(volts=3.65, milliamps=-1, duty=3229):
     return {"WindingVoltageA": round(volts * 100), "WindingCurrentA": milliamps, "DutyCycle": duty}
 
 
+#: mast07's open circuit: the position stayed at 2 while the move "ran".
+STILL = 0
+
+
 def _errors(caplog):
     return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
 
@@ -119,7 +124,7 @@ class TestFaults:
     def test_full_voltage_with_no_current_is_an_open_circuit(self, stage, caplog):
         """mast07 after the power cycle: 3.65 V on the winding, -1 mA through it."""
         for _ in range(stage_module.DRIVE_FAULT_READS):
-            stage._watch_drive(_drive(), running=True)
+            stage._watch_drive(_drive(), running=True, progress=STILL)
 
         errors = _errors(caplog)
         assert len(errors) == 1, errors
@@ -128,7 +133,7 @@ class TestFaults:
     def test_a_running_move_with_the_power_stage_off_is_reported(self, stage, caplog):
         """mast07 before the power cycle: the move ran, PWRSts read off, nothing was driven."""
         for _ in range(stage_module.DRIVE_FAULT_READS):
-            stage._watch_drive(_drive(power_state="off", winding_volts=1.38, duty_cycle=0), running=True)
+            stage._watch_drive(_drive(power_state="off", winding_volts=1.38, duty_cycle=0), running=True, progress=STILL)
 
         errors = _errors(caplog)
         assert len(errors) == 1, errors
@@ -136,22 +141,22 @@ class TestFaults:
 
     def test_a_fault_is_reported_once_per_move(self, stage, caplog):
         for _ in range(10):
-            stage._watch_drive(_drive(), running=True)
+            stage._watch_drive(_drive(), running=True, progress=STILL)
         assert len(_errors(caplog)) == 1, "a 150 s homing must not log it 75 times"
 
     def test_a_single_read_is_not_a_fault(self, stage, caplog):
         """The first read of a move can catch the drive before current builds up."""
-        stage._watch_drive(_drive(), running=True)
-        stage._watch_drive(_drive(winding_milliamps=400), running=True)
-        stage._watch_drive(_drive(), running=True)
+        stage._watch_drive(_drive(), running=True, progress=STILL)
+        stage._watch_drive(_drive(winding_milliamps=400), running=True, progress=STILL)
+        stage._watch_drive(_drive(), running=True, progress=STILL)
         assert _errors(caplog) == [], "the reads must be consecutive"
 
     def test_the_next_move_reports_it_again(self, stage, caplog):
         for _ in range(stage_module.DRIVE_FAULT_READS):
-            stage._watch_drive(_drive(), running=True)
-        stage._watch_drive(_drive(), running=False)
+            stage._watch_drive(_drive(), running=True, progress=STILL)
+        stage._watch_drive(_drive(), running=False, progress=STILL)
         for _ in range(stage_module.DRIVE_FAULT_READS):
-            stage._watch_drive(_drive(), running=True)
+            stage._watch_drive(_drive(), running=True, progress=STILL)
         assert len(_errors(caplog)) == 2
 
     @pytest.mark.parametrize(
@@ -165,15 +170,104 @@ class TestFaults:
     )
     def test_a_healthy_or_unread_drive_is_not_a_fault(self, stage, caplog, drive):
         for _ in range(5):
-            stage._watch_drive(drive, running=True)
+            stage._watch_drive(drive, running=True, progress=STILL)
         assert _errors(caplog) == []
 
     def test_nothing_is_reported_without_a_move(self, stage, caplog):
         """At rest the power stage may be off, or the winding held, by design."""
         for _ in range(5):
-            stage._watch_drive(_drive(power_state="off"), running=False)
-            stage._watch_drive(_drive(), running=False)
+            stage._watch_drive(_drive(power_state="off"), running=False, progress=STILL)
+            stage._watch_drive(_drive(), running=False, progress=STILL)
         assert _errors(caplog) == []
+
+
+#: A normal move advances about 12,000 counts between two reads (mast01 and mast04, 22 Dec).
+MOVING = 12_000
+
+
+class TestProgress:
+    """The winding current reads low on moves that run normally, in both directions.
+
+    mast01 and mast04 on 22 Dec: -3.2 to -3.5 V and -1 mA on every downward move, and 6 to
+    14 mA on some upward ones (mast03 too, 29 Nov), each move completing. Only a stage that
+    is not moving is reported.
+    """
+
+    def test_a_downward_move_reading_minus_one_milliamp_is_not_a_fault(self, stage, caplog):
+        for _ in range(5):
+            stage._watch_drive(_drive(winding_volts=-3.52, winding_milliamps=-1), running=True, progress=MOVING)
+        assert _errors(caplog) == []
+
+    @pytest.mark.parametrize("milliamps", [6, 10, 14])
+    def test_an_upward_move_reading_a_few_milliamps_is_not_a_fault(self, stage, caplog, milliamps):
+        for _ in range(5):
+            stage._watch_drive(_drive(winding_volts=3.52, winding_milliamps=milliamps), running=True, progress=MOVING)
+        assert _errors(caplog) == []
+
+    def test_encoder_jitter_is_not_progress(self, stage, caplog):
+        """mast07's open circuit: the encoder read 2 -> 23 -> 2."""
+        for _ in range(stage_module.DRIVE_FAULT_READS):
+            stage._watch_drive(_drive(), running=True, progress=21)
+
+        errors = _errors(caplog)
+        assert len(errors) == 1, errors
+        assert "open" in errors[0] and "connector" in errors[0] and "moved 21 counts" in errors[0]
+
+    def test_a_read_with_no_previous_position_does_not_count(self, stage, caplog):
+        """The first read after a move is commanded has nothing to measure progress against."""
+        stage._watch_drive(_drive(), running=True, progress=None)
+        stage._watch_drive(_drive(), running=True, progress=STILL)
+        assert _errors(caplog) == []
+        stage._watch_drive(_drive(), running=True, progress=STILL)
+        assert len(_errors(caplog)) == 1
+
+    def test_progress_at_the_minimum_is_progress(self, stage, caplog):
+        least = stage_module.MIN_DRIVE_PROGRESS_COUNTS
+        for _ in range(stage_module.DRIVE_FAULT_READS):
+            stage._watch_drive(_drive(), running=True, progress=least)
+        assert _errors(caplog) == []
+        for _ in range(stage_module.DRIVE_FAULT_READS):
+            stage._watch_drive(_drive(), running=True, progress=least - 1)
+        assert len(_errors(caplog)) == 1
+
+
+MVCMD_RUNNING = 0x80
+
+
+class StatusXimc(FakeXimc):
+    """A controller that answers each `get_status` with the next position, moving, and `chart`."""
+
+    def __init__(self, positions, chart):
+        super().__init__(chart)
+        self.positions = iter(positions)
+
+    def get_status(self, device, ref):
+        for k, v in _status(CurPosition=next(self.positions), MvCmdSts=MVCMD_RUNNING).__dict__.items():
+            setattr(ref, k, v)
+        return OK
+
+
+def test_ontimer_measures_progress_against_the_previous_read(stage, monkeypatch, caplog):
+    """A stage that moves, then stops while still driven, is reported two still reads later.
+
+    Progress is the change since the previous read: measured from the oldest kept read, or
+    after this read is stored, the stop would be missed or the move itself reported.
+    """
+    positions = [0, MOVING, 2 * MOVING, 2 * MOVING, 2 * MOVING]
+    monkeypatch.setattr(stage_module, "ximclib", StatusXimc(positions, _chart(volts=-3.5, milliamps=-1)), raising=False)
+    monkeypatch.setattr(stage_module, "status_t", SimpleNamespace)
+    monkeypatch.setattr(stage_module, "MvcmdStatus", SimpleNamespace(MVCMD_RUNNING=MVCMD_RUNNING), raising=False)
+    for name in ("check_current_status", "_end_abort_when_at_rest", "_advance_homing"):
+        monkeypatch.setattr(stage, name, lambda *a, **kw: None)
+    stage.unit = None
+    stage.latest_positions = deque(maxlen=3)
+
+    for _ in range(len(positions) - 1):
+        stage.ontimer()
+    assert _errors(caplog) == [], "the stage was still advancing, or had only just stopped"
+    stage.ontimer()
+    errors = _errors(caplog)
+    assert len(errors) == 1 and "moved 0 counts" in errors[0], errors
 
 
 def test_the_log_line_tolerates_missing_readings():
