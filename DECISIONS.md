@@ -2,6 +2,36 @@
 
 ---
 
+## [2026-12-23] The stage's no-motor-current fault also needs the stage not to be moving
+
+**Why:** the "no motor current" drive fault (`Stage._drive_faults`, from #423) logged "the
+motor circuit is open" on moves that ran normally: the winding current reads -1 mA on every
+downward move (mast01 26 Nov and 22 Dec, mast04 22 Dec) and 6 to 14 mA on some upward ones
+(mast01 22 Dec, mast03 29 Nov), under `NO_CURRENT_MILLIAMPS`. The open circuit the check was
+built for (mast07, 24 Nov) read the same -1 mA. What separates them is motion. #445.
+
+**What:**
+- The fault also requires the position (`CurPosition`) to have moved less than
+  `MIN_DRIVE_PROGRESS_COUNTS` (500) since the previous `ontimer` read. Normal moves advance
+  11,800 to 13,500 counts per 2 s read; mast07's encoder jittered by 21. 500 is near the
+  geometric mean, about 24x from each.
+- `ontimer` computes the progress from `latest_positions[-1]` before appending this read. The
+  first read after a move, leg or nudge clears the history has no progress and does not count,
+  so a real open circuit is reported one read later than before.
+- The current clause stays (team decision, 23 Dec). A stage that is blocked while its current
+  reads normally is still not reported; a general stall alarm is left for its own issue.
+- The message states what was read: volts, the current reading and the counts moved, with the
+  open circuit as the likely cause. One wording for both polarities: #445 suggested "driven but
+  not moving" for negative voltage, but the low reading is not specific to one polarity, and a
+  blocked stage reading a low current has not been seen on a unit (team decision, 23 Dec).
+- `is_stationary` is not reused: it needs exact equality over three reads after a clear and
+  drives the nudges.
+
+**Implications:** a stage that stalls with a low current reading (either polarity) is still
+reported. The issue stays open until an on-sky night shows no false alarm, startup homing
+included: homing's slow second phase runs at a speed set in the controller, not in code, and
+the logs do not show how far it moves per read.
+
 ## [2026-11-29] Autofocus accepts a solution whose sweep brackets focus; `max_tolerance` only warns
 
 **Why:** ps3cli's `tolerance` is the depth of focus, `sqrt(0.05) * d0 / sqrt(a)`, not an

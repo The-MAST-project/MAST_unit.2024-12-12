@@ -246,6 +246,11 @@ DRIVEN_WINDING_VOLTS = 1.0
 #: ... and below this current nothing flows through it: an open motor circuit. A DC motor
 #: driven at a few volts, moving or stalled, draws hundreds of mA.
 NO_CURRENT_MILLIAMPS = 20
+#: ... unless the position advanced at least this much since the previous read: the current
+#: reading is no proof on its own, as it reads -1 mA on normal downward moves and under 20 mA
+#: on some upward ones (MAST_unit#445). Normal moves advance about 12,000 counts per read;
+#: mast07's open circuit jittered by 21.
+MIN_DRIVE_PROGRESS_COUNTS = 500
 
 #: The preset names the API accepts, for anyone building a UI over it.
 stage_position_names: list[str] = [p.value for p in StagePresetPosition]
@@ -1125,7 +1130,8 @@ from pyximc import *
             return
 
         self.check_current_status(hw_status)
-        self._watch_drive(self._drive, running=(hw_status.MvCmdSts & MvcmdStatus.MVCMD_RUNNING) != 0)
+        progress = abs(hw_status.CurPosition - self.latest_positions[-1]) if self.latest_positions else None
+        self._watch_drive(self._drive, running=(hw_status.MvCmdSts & MvcmdStatus.MVCMD_RUNNING) != 0, progress=progress)
 
         self._position = hw_status.CurPosition
         self.latest_positions.append(self._position)
@@ -1214,8 +1220,12 @@ from pyximc import *
             encoder_position=getattr(hw_status, "EncPosition", None),
         )
 
-    def _drive_faults(self, drive: StageDrive) -> dict[str, str]:
-        """The drive faults `drive` shows while a move runs, by name, with what to do about each."""
+    def _drive_faults(self, drive: StageDrive, progress: int | None) -> dict[str, str]:
+        """The drive faults `drive` shows while a move runs, by name, with what to do about each.
+
+        `progress` is the counts the position moved since the previous read, None when there
+        is no previous read to measure from.
+        """
         faults = {}
         if drive.power_state == "off":
             faults["power stage off"] = (
@@ -1228,14 +1238,17 @@ from pyximc import *
             and drive.winding_milliamps is not None
             and abs(drive.winding_volts) >= DRIVEN_WINDING_VOLTS
             and abs(drive.winding_milliamps) < NO_CURRENT_MILLIAMPS
+            and progress is not None
+            and progress < MIN_DRIVE_PROGRESS_COUNTS
         ):
             faults["no motor current"] = (
-                f"the motor is driven at {drive.winding_volts:.2f} V but draws {drive.winding_milliamps} mA: "
-                "the motor circuit is open -- check the motor connector, cable and winding"
+                f"the motor is driven at {drive.winding_volts:.2f} V, the winding current reads "
+                f"{drive.winding_milliamps} mA and the stage moved {progress} counts since the last read: "
+                "the motor circuit is likely open -- check the motor connector, cable and winding"
             )
         return faults
 
-    def _watch_drive(self, drive: StageDrive | None, running: bool) -> None:
+    def _watch_drive(self, drive: StageDrive | None, running: bool, progress: int | None) -> None:
         """Report each drive fault once per move, once it has lasted `DRIVE_FAULT_READS` reads.
 
         Neither fault raises a controller flag, so without this a move just runs out its
@@ -1247,7 +1260,7 @@ from pyximc import *
             self._drive_fault_reads.clear()
             self._drive_faults_reported.clear()
             return
-        faults = self._drive_faults(drive)
+        faults = self._drive_faults(drive, progress)
         for name in list(self._drive_fault_reads):
             if name not in faults:
                 del self._drive_fault_reads[name]
