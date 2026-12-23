@@ -10,12 +10,13 @@ Needs no hardware: the guider, mount and unit are stand-ins, and the waits do no
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
 
 import acquirer as acquirer_module
-from acquirer import ACQUISITION_CANCELLED, GUIDING_NEVER_LOCKED, Acquirer
+from acquirer import ACQUISITION_CANCELLED, Acquirer
 from common.activities import UnitActivities
 from common.canonical import CanonicalResponse, CanonicalResponse_Ok
 from common.interfaces.guiding import GuiderTypes
@@ -52,11 +53,15 @@ class _Guider:
         self._backend = object.__new__(PHD2Connector)
         self.unit = unit
         self.response = response
+        self.stops = 0
 
     def start_guiding(self) -> CanonicalResponse:
         if self.response.succeeded:
             self.unit.start_activity(UnitActivities.Guiding)
         return self.response
+
+    def stop_guiding(self) -> None:
+        self.stops += 1
 
     @property
     def is_locked(self) -> bool:
@@ -64,16 +69,8 @@ class _Guider:
 
 
 class _Unit:
-    """Plays out a guiding session, one scripted PHD2 state per pass of the wait loop.
-
-    Each `is_active(Guiding)` -- the loop's condition -- moves to the next state. When the
-    script runs out, guiding stops, as `stop_guiding()` would stop it. `"<cancelled>"`
-    ends `Acquiring` and then `Guiding`, as `stop_acquisition_and_guiding()` does.
-    """
-
-    def __init__(self, script: list[str]):
+    def __init__(self):
         self.active: set[UnitActivities] = {UnitActivities.Acquiring}
-        self.script = list(script)
         self.phd2_state = "Stopped"
         self.observed: list[str] = []  # the states the loop actually saw
         self.mount = SimpleNamespace(stop_tracking=lambda: None)
@@ -82,16 +79,6 @@ class _Unit:
         self.required_guider: _Guider | None = None
 
     def is_active(self, activity) -> bool:
-        if activity == UnitActivities.Guiding and activity in self.active:
-            if not self.script:
-                self.end_activity(UnitActivities.Guiding)
-            elif self.script[0] == "<cancelled>":
-                self.script.pop(0)
-                self.end_activity(UnitActivities.Acquiring)
-                self.end_activity(UnitActivities.Guiding)
-            else:
-                self.phd2_state = self.script.pop(0)
-                self.observed.append(self.phd2_state)
         return activity in self.active
 
     def start_activity(self, activity) -> None:
@@ -101,32 +88,55 @@ class _Unit:
         self.active.discard(activity)
 
 
-def _handover(response: CanonicalResponse, script: list[str]):
-    unit = _Unit(script)
+class _Script:
+    """The run's cancel event, playing out a guiding session: one scripted PHD2 state per
+    pass of the wait loop, which polls it. `"<stopped>"`, or the script running out, is a stop."""
+
+    def __init__(self, unit: _Unit, script: list[str]):
+        self.unit = unit
+        self.script = list(script)
+        self.stopped = False
+
+    def is_set(self) -> bool:
+        if not self.stopped:
+            if not self.script or self.script[0] == "<stopped>":
+                self.stopped = True
+            else:
+                self.unit.phd2_state = self.script.pop(0)
+                self.unit.observed.append(self.unit.phd2_state)
+        return self.stopped
+
+
+def _handover(response: CanonicalResponse, script: list[str], outcome: LatestAcquisition | None = None):
+    unit = _Unit()
     unit.required_guider = _Guider(unit, response)
     acquirer = object.__new__(Acquirer)
     acquirer.unit = unit
-    outcome = LatestAcquisition(state=AcquisitionState.RUNNING).begin()
-    failure = acquirer._hand_over_to_guider("test", outcome)
+    outcome = outcome or LatestAcquisition(state=AcquisitionState.RUNNING).begin()
+    acquisition = SimpleNamespace(latest=outcome, cancelled=_Script(unit, script), guiding_started=False)
+    acquirer._current = acquisition  # as `begin` leaves it
+    failure = acquirer._hand_over_to_guider("test", acquisition)
     return failure, outcome, unit
 
 
 # -- the handover -----------------------------------------------------------------------
 
 
-def test_a_lock_makes_the_outcome_guiding_and_guiding_ending_is_not_a_failure():
+def test_a_lock_makes_the_outcome_guiding_and_a_stop_after_it_is_not_a_failure():
     failure, outcome, unit = _handover(CanonicalResponse_Ok, ["Calibrating", "Guiding", "LostLock", "Guiding"])
 
     assert failure is None
     assert unit.observed == ["Calibrating", "Guiding", "LostLock", "Guiding"]
     # GUIDING from the first lock; a later LostLock does not take it back.
     assert outcome.state == AcquisitionState.GUIDING
-    assert UnitActivities.Acquiring not in unit.active
+    assert unit.required_guider.stops == 1
+    # The run's to clear, in `run_acquisition`, after the outcome is settled.
+    assert UnitActivities.Acquiring in unit.active
+    assert UnitActivities.Guiding in unit.active
 
 
 def test_still_calibrating_is_still_running():
     outcome = LatestAcquisition(state=AcquisitionState.RUNNING).begin()
-    unit = _Unit(["Calibrating", "Calibrating"])
     seen: list[AcquisitionState] = []
 
     class _Watching(_Guider):
@@ -135,19 +145,33 @@ def test_still_calibrating_is_still_running():
             seen.append(outcome.state)
             return super().is_locked
 
+    unit = _Unit()
     unit.required_guider = _Watching(unit, CanonicalResponse_Ok)
     acquirer = object.__new__(Acquirer)
     acquirer.unit = unit
-    acquirer._hand_over_to_guider("test", outcome)
+    acquisition = SimpleNamespace(
+        latest=outcome, cancelled=_Script(unit, ["Calibrating", "Calibrating"]), guiding_started=False
+    )
+    acquirer._current = acquisition
+    acquirer._hand_over_to_guider("test", acquisition)
 
     assert seen == [AcquisitionState.RUNNING, AcquisitionState.RUNNING]
+
+
+def test_a_long_calibration_does_not_end_the_handover():
+    """PHD2's `is_guiding` is false through calibration, so it cannot be what ends the wait."""
+    failure, outcome, unit = _handover(CanonicalResponse_Ok, ["Calibrating"] * 30 + ["Guiding"])
+
+    assert failure is None
+    assert unit.observed.count("Calibrating") == 30
+    assert outcome.state == AcquisitionState.GUIDING
 
 
 def test_calibrating_and_lost_lock_are_not_a_lock():
     failure, outcome, _ = _handover(CanonicalResponse_Ok, ["Calibrating", "LostLock", "Selected"])
 
-    assert failure == GUIDING_NEVER_LOCKED
-    assert outcome.state == AcquisitionState.RUNNING  # run_acquisition settles it to FAILED
+    assert failure == ACQUISITION_CANCELLED
+    assert outcome.state == AcquisitionState.RUNNING  # run_acquisition settles it
 
 
 def test_a_refused_handover_is_a_failure_not_a_success():
@@ -161,14 +185,14 @@ def test_a_refused_handover_is_a_failure_not_a_success():
     assert failure.startswith("handover to guiding failed: ")
     assert "cannot guide" in failure
     assert outcome.state == AcquisitionState.RUNNING
-    assert UnitActivities.Acquiring not in unit.active  # unwound like a failed phase
 
 
-def test_a_cancellation_before_a_lock_is_a_cancellation():
-    failure, _, unit = _handover(CanonicalResponse_Ok, ["Calibrating", "<cancelled>"])
+def test_a_stop_before_a_lock_is_a_cancellation_and_stops_the_calibration():
+    """The stop route stops PHD2 only if it is guiding; calibrating, it is not."""
+    failure, _, unit = _handover(CanonicalResponse_Ok, ["Calibrating", "<stopped>"])
 
     assert failure == ACQUISITION_CANCELLED
-    assert not unit.active
+    assert unit.required_guider.stops == 1
 
 
 # -- the outcome's lifecycle ------------------------------------------------------------
@@ -204,20 +228,33 @@ def test_start_publishes_a_fresh_running_outcome_before_the_thread_runs(no_threa
     assert len(no_thread) == 1  # and the run was handed to a thread, not run here
 
 
+def _bare_acquirer() -> Acquirer:
+    acquirer = object.__new__(Acquirer)
+    acquirer.unit = SimpleNamespace(end_activity=lambda activity: None)
+    return acquirer
+
+
+def _acquisition(outcome: LatestAcquisition, stopped: bool = False) -> SimpleNamespace:
+    cancelled = threading.Event()
+    if stopped:
+        cancelled.set()
+    return SimpleNamespace(folder="unused", failure=None, latest=outcome, cancelled=cancelled, guiding_started=False)
+
+
 @pytest.mark.parametrize(
-    ("failure", "state"),
+    ("failure", "stopped", "state"),
     [
-        (None, AcquisitionState.ENDED),
-        (ACQUISITION_CANCELLED, AcquisitionState.ABORTED),
-        ("phase 'sky' did not reach tolerance after 3 tries", AcquisitionState.FAILED),
-        (GUIDING_NEVER_LOCKED, AcquisitionState.FAILED),
+        (None, False, AcquisitionState.ENDED),
+        (None, True, AcquisitionState.ENDED),  # stopped after a lock: guiding's normal end
+        (ACQUISITION_CANCELLED, True, AcquisitionState.ABORTED),
+        ("phase 'sky' did not reach tolerance after 3 tries", False, AcquisitionState.FAILED),
     ],
 )
-def test_run_acquisition_settles_the_outcome(monkeypatch, failure, state):
-    acquirer = object.__new__(Acquirer)
+def test_run_acquisition_settles_the_outcome(monkeypatch, failure, stopped, state):
+    acquirer = _bare_acquirer()
     monkeypatch.setattr(acquirer, "do_acquire", lambda acquisition: failure, raising=False)
     outcome = LatestAcquisition(state=AcquisitionState.GUIDING).begin()
-    acquisition = SimpleNamespace(folder="unused", failure=None, latest=outcome)
+    acquisition = _acquisition(outcome, stopped)
 
     acquirer.run_acquisition(acquisition)
 
@@ -227,14 +264,14 @@ def test_run_acquisition_settles_the_outcome(monkeypatch, failure, state):
 
 
 def test_an_acquisition_that_raises_settles_as_failed(monkeypatch):
-    acquirer = object.__new__(Acquirer)
+    acquirer = _bare_acquirer()
 
     def boom(acquisition):
         raise RuntimeError("the solver fell over")
 
     monkeypatch.setattr(acquirer, "do_acquire", boom, raising=False)
     outcome = LatestAcquisition(state=AcquisitionState.RUNNING).begin()
-    acquisition = SimpleNamespace(folder="unused", failure=None, latest=outcome)
+    acquisition = _acquisition(outcome)
 
     acquirer.run_acquisition(acquisition)
 
@@ -244,7 +281,9 @@ def test_an_acquisition_that_raises_settles_as_failed(monkeypatch):
 
 def test_a_refused_request_leaves_the_previous_outcome_alone(no_thread):
     acquirer = object.__new__(Acquirer)
-    acquirer.unit = SimpleNamespace(mount=None, guider=object(), imager=object(), solver=object(), stage=object())
+    acquirer.unit = SimpleNamespace(
+        mount=None, guider=object(), imager=object(), solver=object(), stage=object(), is_active=lambda activity: False
+    )
     previous = LatestAcquisition(state=AcquisitionState.ENDED).begin()
     acquirer.latest = previous
 

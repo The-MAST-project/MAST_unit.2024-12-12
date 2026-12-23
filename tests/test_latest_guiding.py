@@ -159,7 +159,7 @@ def guider(backend=None) -> Guider:
     g.latest_guiding = None
     unit = SimpleNamespace(
         plan_owner="PLAN_G",
-        acquirer=SimpleNamespace(latest_acquisition=object()),
+        acquirer=SimpleNamespace(latest_acquisition=object(), is_running=False, cancel=lambda: False),
         mount=SimpleNamespace(is_tracking=True, start_tracking=lambda: None, stop_tracking=lambda: None),
         imager=None,
         guider=g,

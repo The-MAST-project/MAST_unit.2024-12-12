@@ -127,12 +127,14 @@ class Guider(GuiderInterface):
             self._backend.loop()
 
     def stop_guiding(self):
+        """Stop the backend guiding. `Guiding` is ended here only when no acquisition runs: an
+        acquisition's handover ends it once the run has unwound (`Acquirer.run_acquisition`)."""
         if self._backend is not None:
             self._backend.stop_guiding()
             logger.info("guider bakend guiding stopped")
         if self.latest_guiding is not None:
             self.latest_guiding.finish(True)
-        if self.unit:
+        if self.unit and not (self.unit.acquirer is not None and self.unit.acquirer.is_running):
             self.unit.end_activity(UnitActivities.Guiding)
             logger.info("unit guiding stopped")
 
@@ -237,6 +239,10 @@ class Guider(GuiderInterface):
     def stop_acquisition_and_guiding(self):
         """
         Stops any in-progress exposure and/or guiding
+
+        A running acquisition is asked to end and answers at once; it keeps `Acquiring` (and
+        `Guiding`, `Positioning`) up until its thread has unwound, and a start is refused
+        until then.
         """
         # if not self.connected:
         #     logger.warning('Cannot stop guiding - not-connected')
@@ -250,13 +256,12 @@ class Guider(GuiderInterface):
             #     logger.error(error)
             #     return CanonicalResponse(errors=[error])
 
-            self.unit.end_activity(UnitActivities.Acquiring)
-            self.unit.end_activity(UnitActivities.Guiding)
-            # Positioning too. `do_acquire` raises it around the stage moves between
-            # phases, so a stop that lands in that window used to leave it set for good --
-            # a stale flag that makes the unit look busy to everything that reads status,
-            # and exactly the imbalance `test_activity_flag_balance` refuses.
-            self.unit.end_activity(UnitActivities.Positioning)
+            if self.unit.acquirer is not None and self.unit.acquirer.cancel():
+                logger.info(f"{function_name()}: acquisition asked to stop")
+            else:
+                self.unit.end_activity(UnitActivities.Acquiring)
+                self.unit.end_activity(UnitActivities.Guiding)
+                self.unit.end_activity(UnitActivities.Positioning)
 
             if self.unit.imager is not None and self.unit.imager.is_active(ImagerActivities.Exposing):
                 logger.debug(f"{function_name()}: imager is exposing, stopping exposure ...")

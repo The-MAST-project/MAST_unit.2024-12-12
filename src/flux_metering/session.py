@@ -657,8 +657,9 @@ class FluxMeteringSession:
         Run on this thread rather than through the endpoint, so the call returns exactly
         when the acquisition ends. Started on another thread, its end could only be read
         from `Acquiring`, which is not yet set for a moment after the start -- and a spiral
-        once walked right through that moment (MAST_unit#316). An abort clears `Acquiring`,
-        which the acquisition honors, so this call still returns promptly.
+        once walked right through that moment (MAST_unit#316). `begin` admits it and raises
+        `Acquiring`, as the endpoint does; an abort sets the acquisition's cancel event, which
+        it honors, so this call still returns promptly.
         """
         acquirer = self.unit.acquirer
         if acquirer is None:
@@ -679,6 +680,11 @@ class FluxMeteringSession:
         )
         if isinstance(acquisition, CanonicalResponse):
             self.state.last_error = f"acquisition refused: {acquisition.errors}"
+            return False
+        refusal = acquirer.begin(acquisition)
+        if refusal is not None:
+            MoveGuardian().release_folder(acquisition.folder, logger=logger)
+            self.state.last_error = f"acquisition refused: {refusal}"
             return False
 
         acquirer.run_acquisition(acquisition)

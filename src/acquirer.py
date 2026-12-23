@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from threading import Thread
 from typing import Annotated
@@ -56,8 +57,11 @@ ACQUISITION_CANCELLED = "the acquisition was cancelled"
 STAGE_ARRIVAL_TIMEOUT_SECONDS = 120.0
 STAGE_POLL_SECONDS = 0.2
 
-#: The handover's failure when guiding stops before PHD2 ever locked on a star.
-GUIDING_NEVER_LOCKED = "guiding stopped before locking on a star"
+#: Why a start is refused. A stopped acquisition keeps `Acquiring` up until its thread has
+#: unwound, so a start sent right after a stop is refused as stopping (mast03, 2026-12-16).
+ACQUISITION_STOPPING = "an acquisition is stopping; retry once Acquiring has cleared"
+ACQUISITION_IN_PROGRESS = "an acquisition is in progress; stop it first with stop_acquisition_and_guiding"
+GUIDING_IN_PROGRESS = "guiding is in progress; stop it first with stop_acquisition_and_guiding"
 
 
 def _phases_of(acquisition) -> dict[str, LatestAcquisitionPhase]:
@@ -78,8 +82,9 @@ def _phases_of(acquisition) -> dict[str, LatestAcquisitionPhase]:
 def _settle(latest: LatestAcquisition | None, acquisition, failure: str | None) -> None:
     """Give the record its final state, from how `do_acquire` returned, and write it out.
 
-    A failure string is `FAILED` (or `ABORTED`, for a cancellation); no failure after a
-    lock is `ENDED`, which the handover has already reached. No failure and no lock is the
+    A failure is `ABORTED` when the run was stopped, whatever its text (a stop mid-phase, a
+    solve that raised on a stopped exposure), else `FAILED`; no failure after a lock is
+    `ENDED`, which the handover has already reached. No failure and no lock is the
     acquisition-tuning path (no handover), which also ends here: `ENDED`, nothing wrong.
     Succeeded: it locked, or (tuning) it ended without a failure.
     """
@@ -89,7 +94,7 @@ def _settle(latest: LatestAcquisition | None, acquisition, failure: str | None) 
     if failure is None:
         latest.state = AcquisitionState.ENDED
         latest.finish(True)
-    elif failure == ACQUISITION_CANCELLED:
+    elif acquisition.cancelled.is_set():
         latest.state = AcquisitionState.ABORTED
         latest.finish(False, [failure])
     else:
@@ -118,6 +123,59 @@ class Acquirer:
     #: until the first one starts. A class attribute so an Acquirer built without `__init__`
     #: (the tests) has it too; `start` replaces it on the instance, never mutates this one.
     latest: LatestAcquisition | None = None
+
+    #: The acquisition admitted by `begin` and not yet ended: where a stop finds the run's
+    #: cancel event. Class attributes for the same reason as `latest`; the unit has one acquirer.
+    _current: Acquisition | None = None
+    _admission = threading.Lock()
+
+    def refusal(self) -> str | None:
+        """Why a start would be refused now, or None."""
+        current = self._current
+        if current is not None:
+            return ACQUISITION_STOPPING if current.cancelled.is_set() else ACQUISITION_IN_PROGRESS
+        if self.unit.is_active(UnitActivities.Acquiring):
+            return ACQUISITION_IN_PROGRESS
+        if self.unit.is_active(UnitActivities.Guiding):
+            return GUIDING_IN_PROGRESS
+        return None
+
+    def begin(self, acquisition: Acquisition) -> str | None:
+        """Admit `acquisition` and raise `Acquiring`, or say why not; one check and raise.
+
+        Before the endpoint answers and before the thread exists, so a second start is refused
+        from the first one's answer on (mast03, 2026-11-23: two admitted 17 s apart), and a
+        stop or an abort sent right after the answer finds the run. `run_acquisition` ends it.
+        """
+        with self._admission:
+            refusal = self.refusal()
+            if refusal is not None:
+                return refusal
+            self._current = acquisition  # before the flag: a stop that sees the flag finds the run
+            self.unit.start_activity(UnitActivities.Acquiring)
+        return None
+
+    def cancel(self) -> bool:
+        """Ask the running acquisition to end; False if none runs. Its thread clears its flags."""
+        with self._admission:
+            current = self._current
+        if current is None:
+            return False
+        current.cancelled.set()
+        return True
+
+    @property
+    def is_running(self) -> bool:
+        return self._current is not None
+
+    def _end(self, acquisition: Acquisition) -> None:
+        """End the run's activities: last, once its outcome is settled and its folder released."""
+        with self._admission:
+            self.unit.end_activity(UnitActivities.Positioning)
+            if acquisition.guiding_started:
+                self.unit.end_activity(UnitActivities.Guiding)
+            self._current = None
+            self.unit.end_activity(UnitActivities.Acquiring)
 
     def missing_components(self) -> list[str]:
         """The `REQUIRED_COMPONENTS` this unit did not build, in declaration order."""
@@ -154,6 +212,10 @@ class Acquirer:
         escaping exception would otherwise go to threading's excepthook, i.e. to a stderr
         file nobody reads -- the same way a TypeError in the mastrometry solver's cleanup
         stayed invisible for months.
+
+        The run's activities are cleared here, last: a stop only sets `acquisition.cancelled`,
+        so `Acquiring` reads busy until this thread has unwound (mast03, 2026-12-16), and an
+        exception no longer leaves the unit busy (mast01, 2026-10-25). Admitted by `begin`.
         """
         try:
             acquisition.failure = self.do_acquire(acquisition)
@@ -161,24 +223,27 @@ class Acquirer:
             logger.exception(f"{function_name()}: acquisition failed")
             acquisition.failure = f"the acquisition raised: {ex!r}"
         finally:
-            # Before the folder release, which can wait on artifacts still moving: a caller
-            # polling the outcome should learn how this ended as soon as it has.
-            _settle(getattr(acquisition, "latest", None), acquisition, acquisition.failure)
-            # Removed once every protected artifact has reached the shared area, and never
-            # before -- so a frame that failed to move keeps its folder instead of being
-            # deleted with it.
-            MoveGuardian().release_folder(acquisition.folder, logger=logger)
+            try:
+                # Before the folder release, which can wait on artifacts still moving: a caller
+                # polling the outcome should learn how this ended as soon as it has.
+                _settle(getattr(acquisition, "latest", None), acquisition, acquisition.failure)
+                # Removed once every protected artifact has reached the shared area, and never
+                # before -- so a frame that failed to move keeps its folder instead of being
+                # deleted with it.
+                MoveGuardian().release_folder(acquisition.folder, logger=logger)
+            finally:
+                self._end(acquisition)  # whatever else failed: no escape frees a unit left busy
 
     def _cancelled(self) -> bool:
-        """True once `Acquiring` has been cleared -- the protocol's cancel signal.
+        """True once a stop has asked the running acquisition to end.
 
-        Clearing the flag is how everything here is stopped, and `solve_and_correct`
-        already polls it through `parent_activity`, so a cancellation landing during a
-        SOLVE was always honoured. What it was not honoured during is everything between
-        the solves: the stage moves and the `is_moving` spins. That is most of an
-        acquisition's wall-clock time, and the likeliest moment for an operator to give up on one.
+        Its own event, not the `Acquiring` flag: a flag cleared from outside was read as a
+        cancel by whichever run held it next (mast03, 2026-12-16). `_current` is the caller's
+        own run, since no successor is admitted until that run's `_end`. Polled between the
+        solves too -- the stage moves and the `is_moving` spins -- and passed to `solve_and_correct`.
         """
-        return not self.unit.is_active(UnitActivities.Acquiring)
+        current = self._current
+        return current is not None and current.cancelled.is_set()
 
     def _await_stage(self) -> bool:
         """Wait out a stage move, returning False if cancelled while it runs."""
@@ -240,12 +305,10 @@ class Acquirer:
         """Unwind exactly as a failed phase does.
 
         A cancelled acquisition must leave the unit in the same state as one that could
-        not reach tolerance -- tracking stopped, the exposure series closed, and no
-        activity flag left set. `Positioning` in particular: `do_acquire` raises it around
-        the stage moves, which is precisely where a cancellation now lands.
+        not reach tolerance -- tracking stopped and the exposure series closed. `Acquiring`
+        is `run_acquisition`'s to clear, once the outcome is settled.
         """
         logger.info(f"{op}: acquisition cancelled; unwinding")
-        self.unit.end_activity(UnitActivities.Acquiring)
         if self.unit.is_active(UnitActivities.Positioning):
             self.unit.end_activity(UnitActivities.Positioning)
         try:
@@ -256,30 +319,33 @@ class Acquirer:
         except Exception:  # the unwind must finish even if part of it fails
             logger.exception(f"{op}: error while unwinding a cancelled acquisition")
 
-    def _hand_over_to_guider(self, op: str, outcome: LatestAcquisition | None) -> str | None:
+    def _hand_over_to_guider(self, op: str, acquisition: Acquisition) -> str | None:
         """Start guiding and stay with it until it stops. None, or why the handover failed.
 
         `outcome` becomes `GUIDING` the first time the guider is locked on a star -- for
         PHD2, its state being exactly "Guiding", not merely told to guide -- and `ENDED`
         when guiding stops after that.
 
-        Three ways to fail, each unwound as a failed phase is:
+        Two ways to fail, each unwound as a failed phase is:
 
         - **the guider refuses** (PHD2 cannot connect, or its profile's binning or bpp do
           not match). It returns errors without raising `Guiding`, and this used to
           ignore them: the wait below fell straight through, the mount stopped tracking,
           and the acquisition reported success.
-        - **cancelled before a lock** (`stop_acquisition_and_guiding`, `unit/abort`).
-        - **guiding stops before a lock**: `GUIDING_NEVER_LOCKED`.
+        - **stopped before a lock** (`stop_acquisition_and_guiding`, `unit/abort`).
 
-        A guider that is told to guide and never locks keeps this waiting, as before;
-        the caller's timeout is what ends that (control aborts the unit).
+        With PHD2, guiding ends only when the run is stopped: the wait is on the run's cancel
+        event, not on `Guiding` (no longer cleared from outside) nor on PHD2's `is_guiding`
+        (false through calibration). A guider that is told to guide and never locks keeps
+        this waiting; the caller's timeout is what ends that (control aborts the unit).
 
         The solving backend (anything not PHD2) has no star lock, and its `start_guiding`
         blocks for the whole session, so for it `GUIDING` is set as guiding starts and the
         call is waited out.
         """
         guider = self.unit.required_guider
+        outcome = acquisition.latest
+        acquisition.guiding_started = True
 
         if not isinstance(guider._backend, PHD2Connector):
             if outcome is not None:
@@ -296,7 +362,7 @@ class Acquirer:
                 return f"handover to guiding failed: {'; '.join(response.errors or [])}"
 
             locked = False
-            while self.unit.is_active(UnitActivities.Guiding):
+            while not self._cancelled():
                 if not locked and guider.is_locked:
                     locked = True
                     if outcome is not None:
@@ -305,13 +371,13 @@ class Acquirer:
                     logger.info(f"{op}: guiding, locked on a star")
                 time.sleep(1)
 
+            # Stopped. The stop route stops PHD2 only if it is guiding; this also ends a calibration.
+            guider.stop_guiding()
             if not locked:
-                cancelled = self._cancelled()
                 self._abandon(op)
-                return ACQUISITION_CANCELLED if cancelled else GUIDING_NEVER_LOCKED
+                return ACQUISITION_CANCELLED
 
         # Guiding was stopped, after a lock
-        self.unit.end_activity(UnitActivities.Acquiring)
         self.unit.required_mount.stop_tracking()
         return None
 
@@ -343,7 +409,6 @@ class Acquirer:
         return None
 
     def _unwind_failed_phase(self, acquisition_exposure_series) -> None:
-        self.unit.end_activity(UnitActivities.Acquiring)
         if self.unit.is_active(UnitActivities.Positioning):
             self.unit.end_activity(UnitActivities.Positioning)
         self.unit.required_mount.stop_tracking()
@@ -375,11 +440,11 @@ class Acquirer:
             make_corrections=acquisition.make_corrections,
             imager_settings=settings,
             solving_tolerance=self.spec_phase_tolerance(),
-            parent_activity=UnitActivities.Acquiring,
+            cancelled=self._cancelled,
             phase=phase,
             max_tries=tries,
         )
-        self.latest_acquisition.save_corrections(phase)
+        acquisition.save_corrections(phase)
         logger.info(f"{op}: phase '{phase.upper()}' {achieved_tolerances=}")
         if not achieved_tolerances:
             failure = self._phase_failure(phase, tries)
@@ -500,7 +565,6 @@ class Acquirer:
             if st.ra_j2000_hours is None or st.dec_j2000_degs is None:
                 msg = "cannot get coordinates from mount (mount not connected)"
                 self.unit.errors.append(msg)
-                self.unit.end_activity(UnitActivities.Acquiring)
                 return msg
 
             acquisition.target_ra = st.ra_j2000_hours
@@ -519,8 +583,6 @@ class Acquirer:
             dec=Angle(target_dec_j2000_degs, unit="deg"),
         )
 
-        self.unit.start_activity(UnitActivities.Acquiring)
-
         if not self.unit.required_imager.connected:
             self.unit.required_imager.connected = True
 
@@ -529,7 +591,7 @@ class Acquirer:
         self.unit.required_mount.start_tracking()
         self.unit.start_activity(UnitActivities.Positioning)
         slew_commanded_at: float | None = None
-        if self.latest_acquisition.slew_to_target:
+        if acquisition.slew_to_target:
             self.unit.required_mount.goto_ra_dec_j2000(target_ra_j2000_hours, target_dec_j2000_degs)
             slew_commanded_at = time.monotonic()
 
@@ -569,7 +631,7 @@ class Acquirer:
 
             sky_settings = ImagerSettings(
                 seconds=exposure,
-                base_folder=os.path.join(self.latest_acquisition.folder, phase),
+                base_folder=os.path.join(acquisition.folder, phase),
                 gain=gain,
                 binning=imager_binning,
                 roi=ImagerRoi.from_other(roi=sky_roi),
@@ -601,16 +663,15 @@ class Acquirer:
                 make_corrections=acquisition.make_corrections,
                 imager_settings=sky_settings,
                 solving_tolerance=SolvingTolerance(ra_tolerance, dec_tolerance),
-                parent_activity=UnitActivities.Acquiring,
+                cancelled=self._cancelled,
                 phase="sky",
                 max_tries=tries,
             )
             logger.info(f"{op}: phase '{phase.upper()}' {achieved_tolerances=}")
-            self.latest_acquisition.save_corrections(phase)
+            acquisition.save_corrections(phase)
 
             if not achieved_tolerances:
                 failure = self._phase_failure(phase, tries)
-                self.unit.end_activity(UnitActivities.Acquiring)
                 self.unit.required_mount.stop_tracking()
                 self.unit.required_imager.end_exposure_series(acquisition_exposure_series)
                 return failure
@@ -671,10 +732,10 @@ class Acquirer:
         # The stage is already at SPEC: both versions moved it there and waited for arrival
         # before their last solve, so guiding starts with it there, by either hand-over path.
 
-        if self.latest_acquisition.handover_automatically_to_guider:
+        if acquisition.handover_automatically_to_guider:
             lines.append("starting PHD2 guiding")
             boxed_log(logger, lines)
-            failure = self._hand_over_to_guider(op, getattr(self.latest_acquisition, "latest", None))
+            failure = self._hand_over_to_guider(op, acquisition)
             if failure is not None:
                 return failure
         else:
@@ -682,10 +743,8 @@ class Acquirer:
             boxed_log(logger, lines)
             # End the acquisition but KEEP the mount tracking: the operator fine-tunes the
             # pointing with external tools, then starts guiding via the /start_guiding endpoint.
-            self.unit.end_activity(UnitActivities.Acquiring)
 
-        if self.unit.required_acquirer.latest_acquisition is not None:
-            self.unit.required_acquirer.latest_acquisition.post_process()
+        acquisition.post_process()
         return None
 
     def _target_coordinates(self, op, ra_in, dec_in, object_name, resolve_timeout, pw_status):
@@ -755,7 +814,9 @@ class Acquirer:
 
         Split from the endpoint so a caller already on its own thread can run the
         acquisition with `run_acquisition` and know when it has ended, rather than start it
-        on another thread and infer the end from `Acquiring` (MAST_unit#316).
+        on another thread and infer the end from `Acquiring` (MAST_unit#316). Such a caller
+        admits it with `begin` first, as the endpoint does: `run_acquisition` ends what
+        `begin` started.
         """
         op = function_name()
 
@@ -905,7 +966,15 @@ class Acquirer:
         :param skip_sky: Skip the 'sky' phase
         :param handover_automatically_to_guider: After acquisition, start PHD2 guiding automatically
         :return: The folder path on the MAST-SHARE with the acquisition's products
+
+        Refused while another acquisition runs, is stopping, or guiding is up: one acquisition
+        drives the mount, the imager's exposure series and PHD2 at a time.
         """
+        op = function_name()
+        # Early, so a refused request resolves no name and makes no folder; `begin` decides.
+        refusal = self.refusal()
+        if refusal is not None:
+            return CanonicalResponse(errors=[f"{op}: {refusal}"])
 
         prepared = self.prepare_acquisition(
             seconds=seconds,
@@ -923,10 +992,20 @@ class Acquirer:
         )
         if isinstance(prepared, CanonicalResponse):
             return prepared
-        # The folder exists from here (`Acquisition.__init__` makes it): say where, before
-        # anything is written into it, so control's link is there from the start.
-        self.unit.claim_plan(plan_id)  # accepted: the unit works for the plan from here
-        announce_plan_products(plan_id, PlanStage.Acquisition, prepared.folder)
-        self.start(prepared, plan_id)
+        refusal = self.begin(prepared)
+        if refusal is not None:  # another request was admitted while this one was prepared
+            MoveGuardian().release_folder(prepared.folder, logger=logger)
+            return CanonicalResponse(errors=[f"{op}: {refusal}"])
+        try:
+            # The folder exists from here (`Acquisition.__init__` makes it): say where, before
+            # anything is written into it, so control's link is there from the start.
+            self.unit.claim_plan(plan_id)  # accepted: the unit works for the plan from here
+            announce_plan_products(plan_id, PlanStage.Acquisition, prepared.folder)
+            self.start(prepared, plan_id)
+        except Exception:
+            # Admitted, but no thread will end it: release it here, or every later start is refused.
+            MoveGuardian().release_folder(prepared.folder, logger=logger)
+            self._end(prepared)
+            raise
 
         return CanonicalResponse_Ok

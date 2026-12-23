@@ -6,12 +6,16 @@ nudged, though the move is not over; the stage's `Moving` activity is what ends 
 (or with `move_error` set). A wait on `is_moving` let the solve run with the mirror short of its
 preset (#412).
 
+A failed or cancelled move unwinds the phase; `Acquiring` stays up for the run to clear at its end,
+and a cancel is the run's own event, set by a stop.
+
 Needs no hardware: the stage is a script of the states `ontimer` would leave it in, advanced
 one state per acquirer poll.
 """
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, cast
@@ -101,8 +105,9 @@ def _move(stage, monkeypatch):
 
     monkeypatch.setattr(acquirer_module, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
     unit = stage.unit = _Unit(stage)
-    acquirer = object.__new__(Acquirer)
+    acquirer = stage.acquirer = object.__new__(Acquirer)
     acquirer.unit = cast(Any, unit)
+    acquirer._current = cast(Any, SimpleNamespace(cancelled=threading.Event()))
     failure = acquirer._move_stage("test", StagePresetPosition.Spec, "series")
     return failure, stage.position, unit
 
@@ -143,7 +148,7 @@ def test_a_move_that_ends_off_target_without_an_error_fails(monkeypatch):
     failure, _, unit = _move(stage, monkeypatch)
 
     assert failure is not None and str(SHORT) in failure
-    assert unit.activities == set()
+    assert unit.activities == {UnitActivities.Acquiring}
 
 
 def test_a_move_error_fails(monkeypatch):
@@ -157,7 +162,7 @@ def test_a_move_error_fails(monkeypatch):
     failure, _, unit = _move(stage, monkeypatch)
 
     assert failure is not None and "MVCMD_ERROR" in failure
-    assert unit.activities == set()
+    assert unit.activities == {UnitActivities.Acquiring}
 
 
 def test_a_move_that_never_ends_fails_at_the_deadline(monkeypatch):
@@ -168,13 +173,13 @@ def test_a_move_that_never_ends_fails_at_the_deadline(monkeypatch):
     polls_to_deadline = acquirer_module.STAGE_ARRIVAL_TIMEOUT_SECONDS / acquirer_module.STAGE_POLL_SECONDS
     assert failure is not None and "did not reach" in failure
     assert stage.polls == pytest.approx(polls_to_deadline, abs=1)
-    assert unit.activities == set()
+    assert unit.activities == {UnitActivities.Acquiring}
 
 
 def test_a_cancel_during_the_move_unwinds(monkeypatch):
     def cancel_on_third_poll(stage):
         if stage.polls == 3:
-            stage.unit.end_activity(UnitActivities.Acquiring)
+            stage.acquirer.cancel()
 
     stage = _Stage([Tick(is_moving=True, moving=True, position=SPEC + 40000)], on_poll=cancel_on_third_poll)
 
@@ -182,4 +187,4 @@ def test_a_cancel_during_the_move_unwinds(monkeypatch):
 
     assert failure == ACQUISITION_CANCELLED
     assert stage.polls == 3
-    assert unit.activities == set()
+    assert unit.activities == {UnitActivities.Acquiring}
