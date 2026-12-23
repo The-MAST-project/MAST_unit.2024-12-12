@@ -24,6 +24,13 @@ Operator procedure: [Running a unit](https://github.com/The-MAST-project/MAST/wi
 python app.py [--log-level DEBUG]
 ```
 
+**Stopping it from VS Code.** With the "MAST unit" launch configuration, one click on Stop does
+what Ctrl-C does: the unit aborts its work, closes the covers and shuts its components down.
+Click once and wait for `Application shutdown complete` in the terminal, which can take a few
+minutes if work has to be aborted first. The process may then stay up (#270); a second click
+ends it. A second click **before** that line kills the unit partway through, possibly with the
+covers open. If paused at a breakpoint, Continue first.
+
 `app.py` splits into three pieces, and the split matters if you import it:
 
 - `start_supporting_processes()` starts PWI4, PWShutter and ps3cli and waits up to 30 s

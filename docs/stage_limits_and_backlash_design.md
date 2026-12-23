@@ -88,7 +88,7 @@ switch. The mast00 tests (§12) pin two facts that shape this:
   **borders sit *outside* the driver's own soft limits** (inner/outer split, below) — the driver
   never trips its own border; only a non-driver client does.
 - `IS_ENCODER` is **cleared best-effort on `Component.shutdown()`** so a later XILab session can
-  home. It won't run on a hard kill (e.g. VS Code's red-square stop); the next startup's reconcile
+  home. It won't run on a hard kill (e.g. a second click on VS Code's Stop); the next startup's reconcile
   re-establishes it. An XILab home with borders still set fails *obviously* and is self-clearing
   (verified §12) — a benign footgun.
 

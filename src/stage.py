@@ -895,7 +895,7 @@ from pyximc import *
         Shutdown routine for the **MAST** stage.  Makes it ``idle``
         """
         # Best-effort courtesy: leave the controller without the encoder-border so a later XILab
-        # session can home. Not reached on a hard kill (e.g. VS Code's red-square stop); the next
+        # session can home. Not reached on a hard kill (e.g. a second click on VS Code's Stop); the next
         # startup's reconcile + home re-establishes it.
         if self.connected:
             self._set_encoder_border(False)

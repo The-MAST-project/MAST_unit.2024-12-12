@@ -23,6 +23,9 @@
             "request": "launch",
             "program": "${workspaceFolder}/src/app.py",
             "cwd": "${workspaceFolder}/src",
+            // Stop shuts the unit down, as Ctrl-C does, instead of killing the process.
+            // debugpy honors this although VS Code marks it as not allowed.
+            "onTerminate": "KeyboardInterrupt",
             // "jinja": true,
             "env": {
                 "MAST_PROJECT": "unit",
