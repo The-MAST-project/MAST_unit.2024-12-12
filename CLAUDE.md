@@ -13,6 +13,8 @@ python app.py   # role + identity come from the bootstrap config file
                 # set MAST_CONFIG to point elsewhere for dev/tests
 ```
 
+VS Code's Stop button runs the full unit shutdown (covers closed) through `"onTerminate": "KeyboardInterrupt"` in the "MAST unit" launch configuration. Keep that line: without it, Stop kills the process with the covers as they are. See README, *Running the service*.
+
 ## Adding or changing an endpoint
 
 Read `docs/adding-an-endpoint.md` first. The HTTP surface is declared at the definition site, and `common.endpoints.add_api_route` refuses a handler that declares nothing — so that file is the difference between a route that registers and an `UndeclaredEndpointError` at import.

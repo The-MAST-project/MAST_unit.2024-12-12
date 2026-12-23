@@ -2,6 +2,24 @@
 
 ---
 
+## [2026-12-23] VS Code's Stop button shuts the unit down instead of killing it
+
+**Why:** the unit is run under the VS Code debugger, and debugpy's default on Stop is to kill the
+process. `end_lifespan` never ran, so the covers stayed as they were and the components were not
+shut down.
+
+**What:** the "MAST unit" launch configuration sets `"onTerminate": "KeyboardInterrupt"`. Stop
+then does what Ctrl-C does, and uvicorn runs the lifespan's shutdown. The same change is made in
+MAST_spec#138.
+
+**Implications:**
+- Stop now moves hardware, like `PUT /unit/shutdown`: it closes the covers, and powers down the
+  components whose `power_down_on_shutdown` is set. A restart for a code change pays for a full
+  shutdown.
+- A second click still kills the process at once. It is also how the session ends while #270 is
+  open, since the process can outlive its own shutdown.
+- PHD2, PWI4 and ps3cli still end with the debug session, through debugpy's job object.
+
 ## [2026-11-29] Autofocus accepts a solution whose sweep brackets focus; `max_tolerance` only warns
 
 **Why:** ps3cli's `tolerance` is the depth of focus, `sqrt(0.05) * d0 / sqrt(a)`, not an
