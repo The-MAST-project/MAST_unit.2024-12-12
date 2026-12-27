@@ -8,7 +8,7 @@ of every run, **successful or not**: a failed run's frames are exactly the ones
 worth replaying offline (all five failures of 2026-07-21 were diagnosed from
 saved frames, not from logs).
 
-Three artifacts, mirroring what the ps3cli autofocus flow already produces:
+The artifacts, mirroring what the ps3cli autofocus flow already produces:
 
 * ``status.json`` -- the phase's result model, same convention as
   ``Autofocuser.save_analysis`` (``model_dump_json(indent=4)`` into
@@ -17,6 +17,7 @@ Three artifacts, mirroring what the ps3cli autofocus flow already produces:
   that produces one.  A plot is what makes a bad fit obvious at a glance; the
   numbers alone hid a 9px vertex excursion that only looked benign because the
   parabola averaged it out.
+* ``vcurve-dark.png`` -- the same picture in dark colors.
 * the FITS frames themselves, already written by the phase.
 
 Nothing here may raise.  The frames are the science; losing a plot or a JSON
@@ -28,13 +29,18 @@ from __future__ import annotations
 
 import logging
 import os
+from functools import partial
 
 from calibration.logging_context import init_calibration_log
 from common.filer import Filer, FilingArea, MoveGuardian
+from vcurve_figure import HFD_DARK, HFD_LIGHT, PNG_FILE, Palette, apply_palette, save_light_and_dark
 from vcurve_run import VCurveRun
 
 logger = logging.getLogger("mast.unit." + __name__)
 init_calibration_log(logger)
+
+VCURVE_FIGURE_SIZE_IN = (8, 5)
+VCURVE_DPI = 110
 
 
 def save_status(folder: str | None, status, errors: list[str] | None = None) -> None:
@@ -78,59 +84,64 @@ def plot_vcurve(folder: str | None, result, best_position=None, run: VCurveRun |
         logger.debug("no focus samples to plot")
         return
 
-    path = os.path.join(folder, "vcurve.png")
+    path = os.path.join(folder, PNG_FILE)
     try:
-        import matplotlib
-
-        matplotlib.use("Agg")  # headless: the unit has no display
-        import matplotlib.pyplot as plt
-        import numpy as np
-
-        pos = np.array([s.focus_position for s in samples], dtype=float)
-        hfd = np.array([s.hfd_pixels if s.hfd_pixels is not None else np.nan for s in samples], dtype=float)
-        valid = np.array([bool(s.is_valid) for s in samples])
-
-        fig, ax = plt.subplots(figsize=(8, 5))
-        ax.plot(pos[valid], hfd[valid], "o", color="tab:blue", label="measured (valid)")
-        if (~valid).any():
-            ax.plot(pos[~valid], hfd[~valid], "x", color="tab:red", label="invalid")
-
-        # The fit is on D^2 (a parabola in squared diameter); draw it back in D.
-        a, b, c = (getattr(result, k, None) for k in ("vcurve_a", "vcurve_b", "vcurve_c"))
-        if None not in (a, b, c) and a:
-            xs = np.linspace(pos.min(), pos.max(), 200)
-            d2 = a * xs**2 + b * xs + c
-            ax.plot(xs, np.sqrt(np.clip(d2, 0, None)), "-", color="tab:green", label="fit")
-
-        best = best_position if best_position is not None else getattr(result, "best_focus_position", None)
-        if best is not None:
-            ax.axvline(best, color="tab:orange", lw=2, label=f"best = {best:.1f}")
-            tol = getattr(result, "tolerance", None)
-            if tol:
-                ax.axvspan(best - tol, best + tol, color="tab:orange", alpha=0.12, label=f"tolerance +/-{tol:.0f}")
-
-        dmin = getattr(result, "best_focus_star_diameter", None)
-        stars = getattr(result, "n_consistent_stars", None)
-        subtitle = []
-        if dmin is not None:
-            subtitle.append(f"Dmin={dmin:.2f}px")
-        if stars is not None:
-            subtitle.append(f"{stars} consistent stars")
-        title = "HFD focus V-curve" + (f"  ({', '.join(subtitle)})" if subtitle else "")
-        if run is not None:
-            title += f"\n{run.caption(getattr(result, 'fit_r2', None), folder)}"
-        ax.set_title(title, fontsize=10)
-        ax.set_xlabel("focuser position (ticks)")
-        ax.set_ylabel("HFD (pixels)")
-        ax.grid(alpha=0.3)
-        ax.legend()
-        fig.tight_layout()
-        with MoveGuardian().protect(path):
-            fig.savefig(path, dpi=110)
-        plt.close(fig)
+        save_light_and_dark(
+            folder,
+            partial(_draw_hfd_vcurve, result=result, samples=samples, best_position=best_position, folder=folder, run=run),
+            light=HFD_LIGHT,
+            dark=HFD_DARK,
+            figsize=VCURVE_FIGURE_SIZE_IN,
+            dpi=VCURVE_DPI,
+        )
         logger.info(f"wrote {path}")
     except Exception as ex:
         logger.warning(f"could not plot the V-curve into {path}: {ex}")
+
+
+def _draw_hfd_vcurve(ax, palette: Palette, *, result, samples, best_position, folder: str, run: VCurveRun | None) -> None:
+    """The measured samples, the fit, the vertex and the tolerance band, in ``palette``'s colors."""
+    import numpy as np
+
+    pos = np.array([s.focus_position for s in samples], dtype=float)
+    hfd = np.array([s.hfd_pixels if s.hfd_pixels is not None else np.nan for s in samples], dtype=float)
+    valid = np.array([bool(s.is_valid) for s in samples])
+
+    ax.plot(pos[valid], hfd[valid], "o", color=palette.samples, label="measured (valid)")
+    if (~valid).any():
+        ax.plot(pos[~valid], hfd[~valid], "x", color=palette.alert, label="invalid")
+
+    # The fit is on D^2 (a parabola in squared diameter); draw it back in D.
+    a, b, c = (getattr(result, k, None) for k in ("vcurve_a", "vcurve_b", "vcurve_c"))
+    if None not in (a, b, c) and a:
+        xs = np.linspace(pos.min(), pos.max(), 200)
+        d2 = a * xs**2 + b * xs + c
+        ax.plot(xs, np.sqrt(np.clip(d2, 0, None)), "-", color=palette.curve, label="fit")
+
+    best = best_position if best_position is not None else getattr(result, "best_focus_position", None)
+    if best is not None:
+        ax.axvline(best, color=palette.best, lw=2, label=f"best = {best:.1f}")
+        tol = getattr(result, "tolerance", None)
+        if tol:
+            ax.axvspan(best - tol, best + tol, color=palette.tolerance, alpha=0.12, label=f"tolerance +/-{tol:.0f}")
+
+    dmin = getattr(result, "best_focus_star_diameter", None)
+    stars = getattr(result, "n_consistent_stars", None)
+    subtitle = []
+    if dmin is not None:
+        subtitle.append(f"Dmin={dmin:.2f}px")
+    if stars is not None:
+        subtitle.append(f"{stars} consistent stars")
+    title = "HFD focus V-curve" + (f"  ({', '.join(subtitle)})" if subtitle else "")
+    if run is not None:
+        title += f"\n{run.caption(getattr(result, 'fit_r2', None), folder)}"
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel("focuser position (ticks)")
+    ax.set_ylabel("HFD (pixels)")
+    ax.grid(alpha=0.3, color=palette.grid)
+    ax.legend()
+    ax.figure.tight_layout()
+    apply_palette(ax, palette)
 
 
 def move_to_shared(folder: str | None) -> None:

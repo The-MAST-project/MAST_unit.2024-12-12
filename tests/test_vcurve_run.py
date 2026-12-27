@@ -178,7 +178,7 @@ class TestBothPlottersPrintIt:
 
         plot_vcurve(str(folder), result, run=_run())
 
-        assert len(titles) == 1
+        assert len(titles) == 2, "one on white, one on dark"
         assert all(title.endswith(_run().caption(fit_r2=0.93, folder=str(folder))) for title in titles)
 
 
