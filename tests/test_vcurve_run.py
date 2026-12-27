@@ -213,7 +213,7 @@ class TestThePlotGetsTheSweepItShows:
         assert next(sweeps, "both used") == "both used"
         assert [run.try_number for run in plotted] == [1]
 
-    def test_focuser_calibration_stopped_in_its_second_sweep_shows_the_first(self, monkeypatch):
+    def test_focuser_calibration_stopped_in_its_second_sweep_shows_the_first(self, monkeypatch, tmp_path):
         settings = FocuserCalibrationSettings()
         sweeps = iter([[(float(p), None) for p in POSITIONS], None])
         for name, stub in {
@@ -232,7 +232,7 @@ class TestThePlotGetsTheSweepItShows:
         monkeypatch.setattr(focuser_mod, "plot_vcurve", lambda folder, result, run: plotted.append(run))
         unit = MagicMock(hostname="mast04")
 
-        FocuserCalibrator(unit).calibrate(settings=settings, folder="unused", seed=BEST)
+        FocuserCalibrator(unit).calibrate(settings=settings, folder=str(tmp_path), seed=BEST)
 
         assert [(run.unit, run.try_number, run.max_tries) for run in plotted] == [("mast04", 1, settings.max_tries)]
 
