@@ -27,6 +27,8 @@ START = 20000
 class FakeUnit:
     """Enough of a Unit: real activity bookkeeping, mocked components."""
 
+    hostname = "mast-test"
+
     def __init__(self, *, focus_product=True, known_as_good_position=0):
         self.activities = UnitActivities.Idle
         self.operational = True

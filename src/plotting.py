@@ -5,6 +5,7 @@ import math
 import os
 import re
 import sys
+from functools import partial
 from typing import NamedTuple
 
 import astropy.units as u
@@ -12,13 +13,16 @@ import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
 from astropy.coordinates import Angle
+from matplotlib.axes import Axes
 from matplotlib.patches import Patch
 
 from calibration.analysis.protocols import FocusAnalysisResultLike
+from calibration.analysis.vcurve import vcurve_shape
 from common.corrections import Corrections
-from common.filer import MoveGuardian
 from common.mast_logging import get_logger
 from common.utils import Filer, fromisoformat_zulu, function_name
+from vcurve_figure import PNG_FILE, PS3_DARK, PS3_LIGHT, Palette, apply_palette, save_light_and_dark
+from vcurve_run import VCurveRun
 
 logger = get_logger(__name__)
 filer = Filer(logger)
@@ -27,6 +31,9 @@ logging.getLogger("PIL").setLevel(logging.WARNING)
 
 ra_color = "blue"
 dec_color = "green"
+
+VCURVE_FIGURE_SIZE_IN = (8, 6)
+VCURVE_DPI = 100
 
 
 # Function to determine if the environment is interactive
@@ -40,40 +47,22 @@ class Point(NamedTuple):
     label: str
 
 
-def plot_autofocus_analysis(
+def _draw_autofocus_vcurve(
+    ax: Axes,
+    palette: Palette,
+    *,
     result: FocusAnalysisResultLike,
-    folder: str | None = None,
-    pixel_scale: float = 0.2612,
-    metric_label: str = "Star diameter",
-):
-    """Plot a fitted V-curve.
-
-    Typed against the protocol, not a concrete model, so it renders either
-    analyzer's output -- ps3cli (``focus_analysis.PS3FocusAnalysisResult``) or
-    the self-contained HFD one (``calibration.analysis.models.HFDAutofocusResult``).
-
-    ``metric_label`` names the ordinate, because the two analyzers do not measure
-    the same thing: ps3cli reports a star **RMS** diameter, HFD a **half-flux**
-    diameter.  Pass the analyzer's own term (e.g. ``"HFD"``, ``"Star RMS
-    diameter"``) -- it matters when A/B-ing both on one captured sweep, where two
-    otherwise identical plots must be tellable apart.  The default is deliberately
-    neutral rather than either metric's name.
-    """
-    op = function_name()
-
-    if not result:
-        logger.error(f"{op}: result is None")
-        return
-
-    if not result.has_solution:
-        logger.error(f"{op}: result doesn't have a solution")
-        return
-
+    folder: str | None,
+    pixel_scale: float,
+    metric_label: str,
+    run: VCurveRun | None,
+) -> None:
+    """The fitted V-curve over its samples, in ``palette``'s colors."""
     points: list[Point] = []
     positions: list[int] = []
     star_diameters: list[float] = []
 
-    assert result and result.focus_samples
+    assert result.focus_samples
     for sample in result.focus_samples:
         if not (sample and sample.is_valid):
             continue
@@ -107,25 +96,24 @@ def plot_autofocus_analysis(
     diameter_min = np.sqrt(result.vcurve_a * x_min**2 + result.vcurve_b * x_min + result.vcurve_c)
 
     # Plot the V-curve
-    plt.figure(figsize=(8, 6))
-    plt.plot(x, star_diameter, label=f"{metric_label} (pixels)", color=ra_color)
+    ax.plot(x, star_diameter, label=f"{metric_label} (pixels)", color=palette.curve)
 
     # Add a red tick at the minimum X position on the X-axis
-    plt.axvline(
+    ax.axvline(
         x_min,
         ymin=0,
         ymax=diameter_min,
-        color="black",
+        color=palette.best,
         linestyle=":",
         label=f"Best focus: {int(x_min)} microns",
     )
-    plt.scatter(x_min, diameter_min, color="red", zorder=5)
+    ax.scatter(x_min, diameter_min, color=palette.alert, zorder=5)
 
     # Add a black tick on the Y-axis at the minimum diameter
     min_diam_arcsec = diameter_min * pixel_scale
-    plt.axhline(
+    ax.axhline(
         diameter_min,
-        color="black",
+        color=palette.best,
         linestyle=":",
         label=f"Min. diam.: {diameter_min:.2f} px, {min_diam_arcsec:.2f} arcsec",
     )
@@ -138,45 +126,95 @@ def plot_autofocus_analysis(
     # y_min = np.min(star_diameter)
     y_left = np.sqrt(result.vcurve_a * x_left**2 + result.vcurve_b * x_left + result.vcurve_c) / y_max
     y_right = np.sqrt(result.vcurve_a * x_right**2 + result.vcurve_b * x_right + result.vcurve_c) / y_max
-    plt.axvline(
+    ax.axvline(
         x_left,
         ymin=0,
         ymax=y_left,
-        color=dec_color,
+        color=palette.tolerance,
         linestyle=":",
         label="2.5% diam. increase",
     )
-    plt.axvline(x_right, ymin=0, ymax=y_right, color=dec_color, linestyle=":")
+    ax.axvline(x_right, ymin=0, ymax=y_right, color=palette.tolerance, linestyle=":")
 
     # Add circles and labels at the specified points
     for point in points:
-        plt.scatter(point.x, point.y, color=dec_color, s=25, zorder=5, marker="o")
+        ax.scatter(point.x, point.y, color=palette.samples, s=25, zorder=5, marker="o")
         # Add label in small red font at NE corner
-        plt.text(point.x + 5, point.y + 0.1, str(point.label), color="red", fontsize=10)
+        ax.text(point.x + 5, point.y + 0.1, str(point.label), color=palette.alert, fontsize=10)
 
     # Add labels and title
-    plt.title("Autofocus V-Curve")
-    plt.xlabel("Focuser Position")
-    plt.ylabel(f"{metric_label} (px)")
+    title = "Autofocus V-Curve"
+    if run is not None:
+        fit = (result.vcurve_a, result.vcurve_b, result.vcurve_c, x_min, diameter_min, result.tolerance)
+        fit_r2, _ = vcurve_shape(positions, star_diameters, fit)
+        title += f"\n{run.caption(fit_r2, folder)}"
+    ax.set_title(title, fontsize=10)
+    ax.set_xlabel("Focuser Position")
+    ax.set_ylabel(f"{metric_label} (px)")
 
     tolerance_label = Patch(color="none", label=f"Tolerance: {result.tolerance:.1f} microns")
     # Show grid and legend
-    plt.grid(True)
-    plt.legend(
-        handles=plt.gca().get_legend_handles_labels()[0] + [tolerance_label],
+    ax.grid(True, color=palette.grid)
+    ax.legend(
+        handles=ax.get_legend_handles_labels()[0] + [tolerance_label],
         loc="upper right",
         framealpha=1,
     )
+    apply_palette(ax, palette)
 
+
+def plot_autofocus_analysis(
+    result: FocusAnalysisResultLike,
+    folder: str | None = None,
+    pixel_scale: float = 0.2612,
+    metric_label: str = "Star diameter",
+    run: VCurveRun | None = None,
+):
+    """Plot a fitted V-curve.
+
+    Typed against the protocol, not a concrete model, so it renders either
+    analyzer's output -- ps3cli (``focus_analysis.PS3FocusAnalysisResult``) or
+    the self-contained HFD one (``calibration.analysis.models.HFDAutofocusResult``).
+
+    ``metric_label`` names the ordinate, because the two analyzers do not measure
+    the same thing: ps3cli reports a star **RMS** diameter, HFD a **half-flux**
+    diameter.  Pass the analyzer's own term (e.g. ``"HFD"``, ``"Star RMS
+    diameter"``) -- it matters when A/B-ing both on one captured sweep, where two
+    otherwise identical plots must be tellable apart.  The default is deliberately
+    neutral rather than either metric's name.
+
+    ``run`` is the sweep the curve was measured on, printed under the title.
+
+    Saved on white and on dark (:mod:`vcurve_figure`); the window is dark.
+    """
+    op = function_name()
+
+    if not result:
+        logger.error(f"{op}: result is None")
+        return
+
+    if not result.has_solution:
+        logger.error(f"{op}: result doesn't have a solution")
+        return
+
+    draw = partial(
+        _draw_autofocus_vcurve,
+        result=result,
+        folder=folder,
+        pixel_scale=pixel_scale,
+        metric_label=metric_label,
+        run=run,
+    )
     if folder:
-        file: str = os.path.join(folder, "vcurve.png")
-        logger.info(f"{op}: saved plot in {file}")
-        # Protect the file until it's written and the folder move is scheduled, so the
-        # mover waits for the write instead of racing it (replaces sleep(2)).
-        with MoveGuardian().protect(file):
-            plt.savefig(file, format="png")
+        try:
+            save_light_and_dark(folder, draw, light=PS3_LIGHT, dark=PS3_DARK, figsize=VCURVE_FIGURE_SIZE_IN, dpi=VCURVE_DPI)
+            logger.info(f"{op}: saved plot in {os.path.join(folder, PNG_FILE)}")
+        finally:
+            # Nothing else moves a solve's folder off the RAM disk: a plot that fails must not
+            # cost the frames (#272).
             filer.move_ram_to_shared(folder)
 
+    draw(plt.figure(figsize=VCURVE_FIGURE_SIZE_IN).add_subplot(), PS3_DARK)
     plt.show()
 
 

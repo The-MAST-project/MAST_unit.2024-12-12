@@ -59,6 +59,7 @@ from common.config.calibration import (
 from common.interfaces.imager import ImagerSettings
 from common.utils import time_stamp
 from imaging.hfd import assess_focus_regime
+from vcurve_run import VCurveRun
 
 if TYPE_CHECKING:
     from unit import Unit  # type: ignore[import-untyped]
@@ -147,6 +148,7 @@ class FocuserCalibrator:
         # paths inside (failed slew, aborted acquisition) return before the
         # sweep ever assigns a status, and the artifacts must still be written.
         status: HFDAutofocusStatus | None = None
+        status_run: VCurveRun | None = None  # the sweep `status` came from
         solved = False  # a solution that also PASSED the plausibility gate
         series = imager.start_exposure_series(purpose="focus-calibration")
         try:
@@ -177,6 +179,13 @@ class FocuserCalibrator:
                 logger.info(
                     f"{op}: sweep {self.tries_used}/{st.max_tries} centred on {seed} ({st.images} x {st.spacing} ticks)"
                 )
+                run = VCurveRun.starting(
+                    unit,
+                    exposure=st.exposure,
+                    binning=st.binning,
+                    try_number=self.tries_used,
+                    max_tries=st.max_tries,
+                )
                 samples = self._sweep(seed, st, folder)
                 if samples is None:
                     return self._abort(f"{op}: stopped during sweep {self.tries_used}")
@@ -193,6 +202,7 @@ class FocuserCalibrator:
                     center=center,
                     radius=radius,
                 )
+                status_run = run
                 result = status.analysis_result
                 logger.info(f"{op}: {status.message}")
                 if result is not None and result.has_solution:
@@ -288,7 +298,7 @@ class FocuserCalibrator:
             final.regime = self.regime
             final.tries_used = self.tries_used
             final.solved = solved
-            plot_vcurve(folder, final.analysis_result)
+            plot_vcurve(folder, final.analysis_result, run=status_run)
             save_status(folder, final)
             move_to_shared(folder)
 

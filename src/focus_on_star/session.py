@@ -66,6 +66,7 @@ from focus_on_star.star_selection import FocusStar, field_catalog, find_focus_st
 from imaging.fov import focus_center_bin1, fov_box, fov_box_size, frame_shape_bin1
 from imaging.hfd import field_stars, measure_star, peak_fraction
 from stage import StagePresetPosition
+from vcurve_run import VCurveRun
 
 if TYPE_CHECKING:
     from unit import Unit  # type: ignore[import-untyped]
@@ -318,6 +319,7 @@ class FocusOnStarRun(FocuserCalibrator):
 
         # Bound before the try, so the finally can always read them.
         status: HFDAutofocusStatus | None = None
+        status_run: VCurveRun | None = None  # the sweep `status` came from
         solved = False
         aborted = False
         start_position: int | None = None
@@ -399,6 +401,13 @@ class FocusOnStarRun(FocuserCalibrator):
             seed = start_position
             for attempt in range(ls.max_tries):
                 self.tries_used = attempt + 1
+                run = VCurveRun.starting(
+                    unit,
+                    exposure=st.exposure,
+                    binning=st.binning,
+                    try_number=self.tries_used,
+                    max_tries=ls.max_tries,
+                )
                 samples = self._sweep(seed, st, folder)
                 if samples is None:
                     aborted = True
@@ -411,6 +420,7 @@ class FocusOnStarRun(FocuserCalibrator):
                     star_xy=star_xy,
                     search_radius=ls.star_search_px / ls.binning,
                 )
+                status_run = run
                 state.analysis = status
                 result = status.analysis_result
                 logger.info(f"{op}: sweep {self.tries_used}/{ls.max_tries}: {status.message}")
@@ -465,7 +475,7 @@ class FocusOnStarRun(FocuserCalibrator):
             final = status or HFDAutofocusStatus(message="run produced no analysis", errors=list(self.errors))
             final.tries_used = self.tries_used
             final.solved = solved
-            plot_vcurve(folder, final.analysis_result)
+            plot_vcurve(folder, final.analysis_result, run=status_run)
             save_status(folder, final)
             self._save_run_record(folder)
             move_to_shared(folder)

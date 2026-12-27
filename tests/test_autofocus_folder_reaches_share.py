@@ -51,7 +51,7 @@ def events(harness, monkeypatch):
     monkeypatch.setattr(
         harness,
         "plot_autofocus_analysis",
-        lambda result, folder, pixel_scale, metric_label: recorded.append(("plot", folder)),
+        lambda result, folder, pixel_scale, metric_label, run: recorded.append(("plot", folder)),
     )
     monkeypatch.setattr(harness, "Thread", lambda target, args=(), **kw: types.SimpleNamespace(start=lambda: target(*args)))
     return recorded

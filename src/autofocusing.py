@@ -32,6 +32,7 @@ from focus_analysis import (
 )
 from plotting import plot_autofocus_analysis
 from stage import StagePresetPosition
+from vcurve_run import VCurveRun
 
 if TYPE_CHECKING:
     from unit import Unit  # type: ignore[import-untyped]
@@ -379,6 +380,13 @@ class Autofocuser:
                 #
                 # Acquire images
                 #
+                run = VCurveRun.starting(
+                    self.unit,
+                    exposure=exposure,
+                    binning=_binning,
+                    try_number=try_number + 1,
+                    max_tries=max_tries,
+                )
                 files: list[str] = []
                 stopped: bool = False
                 # Opened and closed per try. Opened once for the whole run, the close at the end
@@ -528,7 +536,7 @@ class Autofocuser:
                     target=plot_autofocus_analysis,
                     # ps3cli's metric is a star RMS diameter -- name it, so an HFD
                     # V-curve over the same sweep is tellable apart at a glance.
-                    args=[self.latest_result, autofocus_folder, pixel_scale, "Star RMS diameter"],
+                    args=[self.latest_result, autofocus_folder, pixel_scale, "Star RMS diameter", run],
                 ).start()
                 plotter_moves_folder = True
 

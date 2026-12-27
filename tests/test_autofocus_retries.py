@@ -150,7 +150,11 @@ class Unit:
         self.stage = Stage()
         self.errors: list[str] = []
         self.activities: set = set()
-        self.pw = types.SimpleNamespace(status=lambda: types.SimpleNamespace(mount=types.SimpleNamespace(is_tracking=True)))
+        self.pw = types.SimpleNamespace(
+            status=lambda: types.SimpleNamespace(
+                mount=types.SimpleNamespace(is_tracking=True, altitude_degs=63.2, azimuth_degs=141.0)
+            )
+        )
         self.unit_conf = types.SimpleNamespace(
             focuser=types.SimpleNamespace(known_as_good_position=KNOWN_AS_GOOD),
             acquisition=types.SimpleNamespace(
