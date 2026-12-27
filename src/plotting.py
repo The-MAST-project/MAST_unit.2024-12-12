@@ -15,10 +15,12 @@ from astropy.coordinates import Angle
 from matplotlib.patches import Patch
 
 from calibration.analysis.protocols import FocusAnalysisResultLike
+from calibration.analysis.vcurve import vcurve_shape
 from common.corrections import Corrections
 from common.filer import MoveGuardian
 from common.mast_logging import get_logger
 from common.utils import Filer, fromisoformat_zulu, function_name
+from vcurve_run import VCurveRun
 
 logger = get_logger(__name__)
 filer = Filer(logger)
@@ -45,6 +47,7 @@ def plot_autofocus_analysis(
     folder: str | None = None,
     pixel_scale: float = 0.2612,
     metric_label: str = "Star diameter",
+    run: VCurveRun | None = None,
 ):
     """Plot a fitted V-curve.
 
@@ -58,6 +61,8 @@ def plot_autofocus_analysis(
     diameter"``) -- it matters when A/B-ing both on one captured sweep, where two
     otherwise identical plots must be tellable apart.  The default is deliberately
     neutral rather than either metric's name.
+
+    ``run`` is the sweep the curve was measured on, printed under the title.
     """
     op = function_name()
 
@@ -155,7 +160,12 @@ def plot_autofocus_analysis(
         plt.text(point.x + 5, point.y + 0.1, str(point.label), color="red", fontsize=10)
 
     # Add labels and title
-    plt.title("Autofocus V-Curve")
+    title = "Autofocus V-Curve"
+    if run is not None:
+        fit = (result.vcurve_a, result.vcurve_b, result.vcurve_c, x_min, diameter_min, result.tolerance)
+        fit_r2, _ = vcurve_shape(positions, star_diameters, fit)
+        title += f"\n{run.caption(fit_r2, folder)}"
+    plt.title(title, fontsize=10)
     plt.xlabel("Focuser Position")
     plt.ylabel(f"{metric_label} (px)")
 

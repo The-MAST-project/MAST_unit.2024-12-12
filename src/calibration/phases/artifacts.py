@@ -31,6 +31,7 @@ import os
 
 from calibration.logging_context import init_calibration_log
 from common.filer import Filer, FilingArea, MoveGuardian
+from vcurve_run import VCurveRun
 
 logger = logging.getLogger("mast.unit." + __name__)
 init_calibration_log(logger)
@@ -61,14 +62,14 @@ def save_status(folder: str | None, status, errors: list[str] | None = None) -> 
         logger.warning(f"could not write {path}: {ex}")
 
 
-def plot_vcurve(folder: str | None, result, best_position=None) -> None:
+def plot_vcurve(folder: str | None, result, best_position=None, run: VCurveRun | None = None) -> None:
     """Plot the focus V-curve (``vcurve.png``) into the run folder.
 
     Plots the measured samples, the fitted parabola ``D^2 = a*x^2 + b*x + c``
     over the sampled range, the solved vertex and the tolerance band, so the
     quality of a fit is judgeable without re-deriving it.  Invalid samples are
     drawn distinctly rather than dropped -- *which* positions failed to measure
-    is diagnostic.
+    is diagnostic.  ``run`` is the sweep they come from, printed under the title.
     """
     if not folder or result is None:
         return
@@ -115,7 +116,10 @@ def plot_vcurve(folder: str | None, result, best_position=None) -> None:
             subtitle.append(f"Dmin={dmin:.2f}px")
         if stars is not None:
             subtitle.append(f"{stars} consistent stars")
-        ax.set_title("HFD focus V-curve" + (f"  ({', '.join(subtitle)})" if subtitle else ""))
+        title = "HFD focus V-curve" + (f"  ({', '.join(subtitle)})" if subtitle else "")
+        if run is not None:
+            title += f"\n{run.caption(getattr(result, 'fit_r2', None), folder)}"
+        ax.set_title(title, fontsize=10)
         ax.set_xlabel("focuser position (ticks)")
         ax.set_ylabel("HFD (pixels)")
         ax.grid(alpha=0.3)

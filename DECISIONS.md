@@ -2,6 +2,27 @@
 
 ---
 
+## [2026-12-27] `vcurve.png` names the run it came from (#458)
+
+**Why:** the image is passed around without its folder, and neither plotter said which unit or
+night it showed. A V-curve in a message could not be matched to its frames.
+
+**What:** both plotters (`plot_autofocus_analysis`, `plot_vcurve`) print one caption under the
+title, built by `vcurve_run.VCurveRun`: unit, UT at the start of the sweep, run folder, try number,
+exposure, binning, telescope alt/az, the fit's R² and the running commit.
+- The run is captured when a sweep starts and handed to the plot with that sweep's analysis, so a
+  run stopped in a later sweep still labels the sweep it shows.
+- The folder is printed from the observing night down: the path carries no time, and a sweep after
+  midnight UT is filed under the previous date.
+- R² is `vcurve_shape`'s for both analyzers: the HFD result carries it, the ps3cli plot computes it
+  from the valid samples. It is printed, not gated on: the 2026-11-29 decision on acceptance stands.
+- The commit is MAST_unit's, not MAST_common's. It is read from git's files once, at import: the
+  service starts no process for it, and a checkout changed under a running service is not reported
+  as the code it runs. Uncommitted changes do not show.
+- A pointing PWI4 cannot give, or a tree without `.git`, is left out of the caption.
+
+**Implications:** one extra PWI4 status read per sweep. `status.json` is unchanged.
+
 ## [2026-11-29] Autofocus accepts a solution whose sweep brackets focus; `max_tolerance` only warns
 
 **Why:** ps3cli's `tolerance` is the depth of focus, `sqrt(0.05) * d0 / sqrt(a)`, not an
